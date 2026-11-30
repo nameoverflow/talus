@@ -5,6 +5,8 @@ src_dir = "src"
 
 [deps]
 objc = { git = "github.com/geisha-lang/objc.gsa", version = "0.1.0" }
+json = { git = "github.com/geisha-lang/json.gsa", version = "0.1.0" }
+toml = { git = "github.com/geisha-lang/toml.gsa", version = "0.1.0" }
 
 [target.native]
 link_flags = [

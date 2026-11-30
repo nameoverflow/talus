@@ -9,7 +9,7 @@ use std.str.{
     intToStr, parseInt, parseFloat, strStartsWith, strTrim, strJoin
 }
 use std.codec.{Value, VNull, VBool, VInt, VStr, VArr, VObj}
-use std.json.{stringify as jsonStringify}
+use json.{stringify as jsonStringify}
 use sys.fs.{readFile, writeFileAtomicMode}
 use config.{Configuration, StatusCommand, expandTilde}
 use layout.{Rect, rectContainsPoint, rectMinX, rectMaxX}

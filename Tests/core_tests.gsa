@@ -428,6 +428,48 @@ def testManagerCore(): Result Void String = {
     assertTrue("space -> Full", kf.layoutName == "Full")?;
     let kp = managerCoreHandleKey(mgr, kvkAnsiP(), false, 16.0, true, Some(intToI64(2)), Nil);
     assertTrue("P pauses", kp.paused && optEqBy(kp.pausedToggled, Some(true), eqBool))?;
+
+    // Auto-shift: focused newly opened assigned app switches to its target workspace;
+    // unfocused background assigned app stays parked on its target workspace.
+    let cfgAssign = Configuration {
+        modifiers: d.modifiers, workspaceMode: "virtual", workspaceCount: 3,
+        masterRatio: d.masterRatio, ratioStep: d.ratioStep, masterCount: d.masterCount,
+        outerGap: d.outerGap, innerGap: d.innerGap, ignoreApps: d.ignoreApps,
+        appWorkspaces: [("com.netease.uuremote", WsIndex(3)), ("com.example.bg", WsIndex(2))],
+        floatWindows: d.floatWindows, statusFormat: d.statusFormat,
+        statusTemplate: d.statusTemplate, statusShowIcon: d.statusShowIcon,
+        workspaceCurrent: d.workspaceCurrent, workspaceOther: d.workspaceOther,
+        statusFonts: d.statusFonts, statusFontSize: d.statusFontSize, statusCommands: d.statusCommands,
+        spaceLabels: d.spaceLabels, workspaceIcons: d.workspaceIcons,
+        statusTextFile: d.statusTextFile, statusStateFile: d.statusStateFile,
+    };
+    let mgr2 = managerCoreNew(cfgAssign, None);
+    let _ = managerCoreRefresh(mgr2, false, 20.0, screens, [c1], Nil, [101], [101], Nil, true, Some(intToI64(1)), false);
+
+    // Background assigned app (not frontmost) -> stays on ws 0, parks cBg
+    let cBg = sampleCand(3, 103, 1003, "com.example.bg", "bg-1");
+    let bgOut = managerCoreRefresh(mgr2, false, 21.0, screens, [c1, cBg], Nil, [101, 103], [101, 103], Nil, true, Some(intToI64(1)), false);
+    assertTrue("bg shift stays on ws 0", bgOut.activeWorkspace == 0 && listEqualsBy(bgOut.activeWindowKeys, [intToI64(1)], eqI64))?;
+
+    // Foreground assigned fixed-size app (is frontmost) -> auto-switches to ws 2, keeps cUu unparked & focused
+    let cUu = CandidateWindow {
+        key: intToI64(4), pid: 1004, bundleId: Some("com.netease.uuremote"), windowId: Some(104),
+        title: "", frame: rectNew(200.0, 120.0, 920.0, 680.0), isResizable: false,
+    };
+    let uuOut = managerCoreRefresh(mgr2, false, 22.0, screens, [c1, cBg, cUu], Nil, [101, 103, 104], [101, 103, 104], Nil, true, Some(intToI64(4)), false);
+    assertTrue("fg shift switches to ws 2", uuOut.activeWorkspace == 2 && listEqualsBy(uuOut.activeWindowKeys, [intToI64(4)], eqI64))?;
+    assertTrue("fg shift does not park uu", !listAny(uuOut.effects, (e) -> match e {
+        EffSetPosition { key, x, y } -> key == intToI64(4) && x >= 1438.0,
+        _ -> false,
+    }))?;
+    assertTrue("fg shift parks c1", listAny(uuOut.effects, (e) -> match e {
+        EffSetPosition { key, x, y } -> key == intToI64(1) && abs(x - 1439.0) < 0.000001,
+        _ -> false,
+    }))?;
+    assertTrue("fg shift focuses uu", listAny(uuOut.effects, (e) -> match e {
+        EffFocus { key, pid } -> key == intToI64(4) && pid == 1004,
+        _ -> false,
+    }))?;
     Ok(())
 }
 
