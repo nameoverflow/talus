@@ -1287,6 +1287,15 @@ pub def managerCoreRefresh(
 
                 if (listLen(autoShifted) > 0) cellSet(core.suppressExternalFocusUntil, now + 0.65) else ();
 
+                let switchedToShifted = match frontmostKey {
+                    Some(fk) if (setHasI64(autoShifted, fk)) -> match vwWorkspaceContaining(core.virtualEngine, fk, eqI64) {
+                        Some(targetWs) if (targetWs != vwActive(core.virtualEngine)) ->
+                            vwSwitchTo(core.virtualEngine, targetWs, eqI64),
+                        _ -> false,
+                    },
+                    _ -> false,
+                };
+
                 let nextActiveRev: Cell (List TrackedWindow) = cellNew(Nil);
                 let cnaw = cellNew(vwActiveWindows(core.virtualEngine));
                 while (match cellGet(cnaw) { Nil -> false, _ -> true }) {
@@ -1341,11 +1350,19 @@ pub def managerCoreRefresh(
                         + " changed=" + (if (stacksChanged || activeChanged) "true" else "false"))
                 } else None;
 
-                if (stacksChanged || activeChanged || switchedExt || force) {
+                if (stacksChanged || activeChanged || switchedExt || switchedToShifted || force) {
                     managerCoreTile(core, now, frontmostKey, effRev)
                 } else ();
 
-                if (listLen(autoShifted) > 0) {
+                if (switchedToShifted) {
+                    match vwActiveFocused(core.virtualEngine, eqI64) {
+                        Some(af) -> match mapGetI64(finalMap, af) {
+                            Some(win) -> emitFocus(core, win, now, effRev),
+                            None -> (),
+                        },
+                        None -> (),
+                    }
+                } else if (listLen(autoShifted) > 0) {
                     let frontWasShifted = match frontmostKey {
                         None -> true,
                         Some(fk) -> setHasI64(autoShifted, fk),
@@ -1361,7 +1378,7 @@ pub def managerCoreRefresh(
                     } else ()
                 } else ();
 
-                if (cellGet(core.virtualSeeded) && (stacksChanged || activeChanged || switchedExt || force)) {
+                if (cellGet(core.virtualSeeded) && (stacksChanged || activeChanged || switchedExt || switchedToShifted || force)) {
                     managerCoreRecordSessionState(core)
                 } else ();
 
