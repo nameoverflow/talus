@@ -6,7 +6,7 @@
 use std.option.{Option, Some, None}
 use std.list.{listLen, listRev, listFilter, listAppend}
 use std.task.{Task, await}
-use objc.{objcClass, objcSel, msgSend0, msgSendInt0, msgSendI64_0, msgSendBool0, fromNSStringPtr}
+use objc.{objcSel, msgSend0, msgSendInt0, msgSendI64_0, msgSendBool0, fromNSStringPtr}
 use util.{eqInt, eqStr, listContainsBy}
 use layout.{Rect, rectNew}
 use screen_geometry.{VisibleWindowCandidate}
@@ -14,7 +14,7 @@ use macos.ffi.{
     c_CGWindowListCopyWindowInfo, c_CGRectMakeWithDictionaryRepresentation,
     c_CFArrayGetCount, c_CFArrayGetValueAtIndex,
     kCGWindowListOptionOnScreenOnly, kCGWindowListExcludeDesktopElements,
-    cfAdoptOpt, resolveGlobalPtr,
+    cfAdoptOpt, resolveGlobalPtr, objcClassOpt, msgSend0Opt,
     nsArrayCount, nsArrayObjectAt, nsDictGetPtrKey,
     nsNumberIntOpt, nsNumberFloatOpt
 }
@@ -44,47 +44,49 @@ pub data WindowDiscoveryResult {
 }
 
 /// Collect regular, unhidden running applications from `NSWorkspace.shared` (call on main thread).
-pub def collectRunningApps(ownPid: Int, ignoredApps: List String, selectedPids: Option (List Int)): List RunningAppInfo = {
-    let wsCls = objcClass("NSWorkspace");
-    if (ptrIsNull(wsCls)) Nil
-    else {
-        let ws = msgSend0(wsCls, objcSel("sharedWorkspace"));
-        let apps = msgSend0(ws, objcSel("runningApplications"));
-        let n = nsArrayCount(apps);
-        let rev: Cell (List RunningAppInfo) = cellNew(Nil);
-        let i = cellNew(0);
-        while (cellGet(i) < n) {
-            let idx = cellGet(i);
-            let app = nsArrayObjectAt(apps, idx);
-            // NSApplicationActivationPolicyRegular == 0
-            let policy = i64ToInt(msgSendI64_0(app, objcSel("activationPolicy")));
-            let hidden = msgSendBool0(app, objcSel("isHidden"));
-            if (policy == 0 && !hidden) {
-                let pid = msgSendInt0(app, objcSel("processIdentifier"));
-                let selectedOk = match selectedPids {
-                    Some(sel) -> listContainsBy(sel, pid, eqInt),
-                    None -> true,
-                };
-                if (pid != ownPid && selectedOk) {
-                    let bPtr = msgSend0(app, objcSel("bundleIdentifier"));
-                    let bundleOpt = if (ptrIsNull(bPtr)) None else {
-                        let bs = fromNSStringPtr(bPtr);
-                        if (strLen(bs) > 0) Some(bs) else None
+pub def collectRunningApps(ownPid: Int, ignoredApps: List String, selectedPids: Option (List Int)): List RunningAppInfo =
+    match objcClassOpt("NSWorkspace") {
+        None -> Nil,
+        Some(wsCls) -> {
+            let ws = msgSend0(wsCls, objcSel("sharedWorkspace"));
+            let apps = msgSend0(ws, objcSel("runningApplications"));
+            let n = nsArrayCount(apps);
+            let rev: Cell (List RunningAppInfo) = cellNew(Nil);
+            let i = cellNew(0);
+            while (cellGet(i) < n) {
+                let idx = cellGet(i);
+                let app = nsArrayObjectAt(apps, idx);
+                // NSApplicationActivationPolicyRegular == 0
+                let policy = i64ToInt(msgSendI64_0(app, objcSel("activationPolicy")));
+                let hidden = msgSendBool0(app, objcSel("isHidden"));
+                if (policy == 0 && !hidden) {
+                    let pid = msgSendInt0(app, objcSel("processIdentifier"));
+                    let selectedOk = match selectedPids {
+                        Some(sel) -> listContainsBy(sel, pid, eqInt),
+                        None -> true,
                     };
-                    let ignored = match bundleOpt {
-                        Some(b) -> listContainsBy(ignoredApps, b, eqStr),
-                        None -> false,
-                    };
-                    if (!ignored) {
-                        cellSet(rev, Cons(RunningAppInfo { pid: pid, bundleId: bundleOpt }, cellGet(rev)))
+                    if (pid != ownPid && selectedOk) {
+                        let bundleOpt = match msgSend0Opt(app, objcSel("bundleIdentifier")) {
+                            None -> None,
+                            Some(bPtr) -> {
+                                let bs = fromNSStringPtr(Some(bPtr));
+                                if (strLen(bs) > 0) Some(bs) else None
+                            },
+                        };
+                        let ignored = match bundleOpt {
+                            Some(b) -> listContainsBy(ignoredApps, b, eqStr),
+                            None -> false,
+                        };
+                        if (!ignored) {
+                            cellSet(rev, Cons(RunningAppInfo { pid: pid, bundleId: bundleOpt }, cellGet(rev)))
+                        } else ()
                     } else ()
-                } else ()
-            } else ();
-            cellSet(i, idx + 1)
-        };
-        listRev(cellGet(rev))
+                } else ();
+                cellSet(i, idx + 1)
+            };
+            listRev(cellGet(rev))
+        },
     }
-}
 
 pub def readCGVisibleCandidatesPub(): (List VisibleWindowCandidate, List Int) = readCGVisibleCandidates()
 pub def readCGExistingWindowIdsPub(): List Int = readCGExistingWindowIds()
@@ -106,49 +108,50 @@ def readCGVisibleCandidates(): (List VisibleWindowCandidate, List Int) = {
             let i = cellNew(0);
             while (cellGet(i) < n) {
                 let idx = cellGet(i);
-                let row = c_CFArrayGetValueAtIndex(ap, intToI64(idx));
-                let layerOk = match nsNumberIntOpt(nsDictGetPtrKey(row, kLayer)) {
-                    Some(0) -> true,
-                    _ -> false,
+                match c_CFArrayGetValueAtIndex(ap, intToI64(idx)) {
+                    None -> (),
+                    Some(row) -> {
+                        let layerOk = match nsNumberIntOpt(nsDictGetPtrKey(row, kLayer)) {
+                            Some(0) -> true,
+                            _ -> false,
+                        };
+                        let alphaOk = match nsNumberFloatOpt(nsDictGetPtrKey(row, kAlpha)) {
+                            Some(a) -> a > 0.0,
+                            None -> true,
+                        };
+                        if (layerOk && alphaOk) {
+                            match (nsNumberIntOpt(nsDictGetPtrKey(row, kOwnerPid)), nsDictGetPtrKey(row, kBounds)) {
+                                (Some(pid), Some(boundsDict)) -> {
+                                    let rectOpt: Option Rect = withAlloca(32, (rectBuf) -> {
+                                        if (c_CGRectMakeWithDictionaryRepresentation(boundsDict, rectBuf) != 0) {
+                                            let x = scopedPtrReadF64Le(rectBuf, 0);
+                                            let y = scopedPtrReadF64Le(rectBuf, 8);
+                                            let w = scopedPtrReadF64Le(rectBuf, 16);
+                                            let h = scopedPtrReadF64Le(rectBuf, 24);
+                                            if (w > 100.0 && h > 80.0) Some(rectNew(x, y, w, h)) else None
+                                        } else None
+                                    });
+                                    match rectOpt {
+                                        Some(rect) -> {
+                                            let widOpt = nsNumberIntOpt(nsDictGetPtrKey(row, kNumber));
+                                            match widOpt {
+                                                Some(wid) -> cellSet(widRev, Cons(wid, cellGet(widRev))),
+                                                None -> (),
+                                            };
+                                            cellSet(candRev, Cons(VisibleWindowCandidate {
+                                                pid: pid,
+                                                windowId: widOpt,
+                                                bounds: rect,
+                                            }, cellGet(candRev)))
+                                        },
+                                        None -> (),
+                                    }
+                                },
+                                _ -> (),
+                            }
+                        } else ()
+                    },
                 };
-                let alphaOk = match nsNumberFloatOpt(nsDictGetPtrKey(row, kAlpha)) {
-                    Some(a) -> a > 0.0,
-                    None -> true,
-                };
-                if (layerOk && alphaOk) {
-                    match nsNumberIntOpt(nsDictGetPtrKey(row, kOwnerPid)) {
-                        Some(pid) -> {
-                            let boundsDict = nsDictGetPtrKey(row, kBounds);
-                            if (!ptrIsNull(boundsDict)) {
-                                let rectOpt: Option Rect = withAlloca(32, (rectBuf) -> {
-                                    if (c_CGRectMakeWithDictionaryRepresentation(boundsDict, rectBuf) != 0) {
-                                        let x = scopedPtrReadF64Le(rectBuf, 0);
-                                        let y = scopedPtrReadF64Le(rectBuf, 8);
-                                        let w = scopedPtrReadF64Le(rectBuf, 16);
-                                        let h = scopedPtrReadF64Le(rectBuf, 24);
-                                        if (w > 100.0 && h > 80.0) Some(rectNew(x, y, w, h)) else None
-                                    } else None
-                                });
-                                match rectOpt {
-                                    Some(rect) -> {
-                                        let widOpt = nsNumberIntOpt(nsDictGetPtrKey(row, kNumber));
-                                        match widOpt {
-                                            Some(wid) -> cellSet(widRev, Cons(wid, cellGet(widRev))),
-                                            None -> (),
-                                        };
-                                        cellSet(candRev, Cons(VisibleWindowCandidate {
-                                            pid: pid,
-                                            windowId: widOpt,
-                                            bounds: rect,
-                                        }, cellGet(candRev)))
-                                    },
-                                    None -> (),
-                                }
-                            } else ()
-                        },
-                        None -> (),
-                    }
-                } else ();
                 cellSet(i, idx + 1)
             };
             (listRev(cellGet(candRev)), listRev(cellGet(widRev)))
@@ -166,9 +169,11 @@ def readCGExistingWindowIds(): List Int = {
             let i = cellNew(0);
             while (cellGet(i) < n) {
                 let idx = cellGet(i);
-                let row = c_CFArrayGetValueAtIndex(ap, intToI64(idx));
-                match nsNumberIntOpt(nsDictGetPtrKey(row, kNumber)) {
-                    Some(wid) -> cellSet(widRev, Cons(wid, cellGet(widRev))),
+                match c_CFArrayGetValueAtIndex(ap, intToI64(idx)) {
+                    Some(row) -> match nsNumberIntOpt(nsDictGetPtrKey(row, kNumber)) {
+                        Some(wid) -> cellSet(widRev, Cons(wid, cellGet(widRev))),
+                        None -> (),
+                    },
                     None -> (),
                 };
                 cellSet(i, idx + 1)

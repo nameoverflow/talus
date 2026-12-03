@@ -1,6 +1,6 @@
 # Talus User Manual
 
-> Complete user guide for **Talus** — an XMonad-inspired tiling window manager for macOS 15+ written in 100% pure Geisha.
+> Complete user guide for **Talus** — an XMonad-inspired tiling window manager for macOS 15+ written in 100% pure Sidra.
 
 ## Contents
 
@@ -29,7 +29,7 @@
 
 ### Option B — Build from Source
 
-Install the [Geisha](https://github.com/geisha-lang/geisha.gsa) toolchain (`~/.geisha/bin/geisha`), then:
+Install the [Sidra](https://github.com/sidra-lang/sidra.sdr) toolchain (`~/.sidra/bin/sidra`), then:
 
 ```sh
 git clone https://github.com/nameoverflow/talus.git
@@ -55,14 +55,14 @@ macOS requires Accessibility permission for any window manager to inspect and mo
 
 Ad-hoc signatures (`-`) change their CDHash on every rebuild, causing macOS TCC to revoke Accessibility permission whenever you recompile. Running `make setup-cert` once creates a 10-year self-signed certificate named **`Talus Local Code Signing`** in your login keychain (trusted strictly for `Code Signing`).
 
-For local development, you can also create an untracked `geisha.local.toml` in the repository root:
+For local development, you can also create an untracked `sidra.local.toml` in the repository root:
 
 ```toml
 [target.macos]
 codesign = "Talus Local Code Signing"
 ```
 
-When `geisha.local.toml` is present, `make app` / `make install` preserves its configured signing identity automatically. For sharing a bundle with another Mac, always run `make dist`, which re-signs a separate copy with ad-hoc `-` to avoid unknown-certificate errors (`-67062`) on other machines.
+When `sidra.local.toml` is present, `make app` / `make install` preserves its configured signing identity automatically. For sharing a bundle with another Mac, always run `make dist`, which re-signs a separate copy with ad-hoc `-` to avoid unknown-certificate errors (`-67062`) on other machines.
 
 ---
 
@@ -156,7 +156,7 @@ Open the native AppKit Settings window in any of three ways:
 
 ### Comment-Preserving Saves
 
-Saving from the Settings UI patches your existing TOML file in place using Geisha's `std.toml.patch`, keeping your comments, blank lines, and unrelated formatting intact.
+Saving from the Settings UI patches your existing TOML file in place using Sidra's `std.toml.patch`, keeping your comments, blank lines, and unrelated formatting intact.
 
 ### External Editing & Hot Reload
 

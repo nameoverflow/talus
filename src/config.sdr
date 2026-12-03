@@ -11,8 +11,8 @@ use std.str.{
 }
 use std.math.{abs}
 use std.codec.{Value, VNull, VBool, VInt, VFloat, VStr, VArr, VObj}
-use std.toml.{parse as tomlParse, stringify as tomlStringify, patch as tomlPatch}
-use std.json.{parse as jsonParse, stringify as jsonStringify}
+use toml.{parse as tomlParse, stringify as tomlStringify, patch as tomlPatch}
+use json.{parse as jsonParse, stringify as jsonStringify}
 use std.path.{pathDirname}
 use sys.fs.{fileExists, readFile, writeFileAtomic, mkdirAll}
 use sys.env.{getEnv}

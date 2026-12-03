@@ -1,6 +1,6 @@
 /// Per-application Actor-based window execution & main-queue dispatch bridge.
 ///
-/// Hard concurrency invariant (enforced by Geisha's `Send` checker):
+/// Hard concurrency invariant (enforced by Sidra's `Send` checker):
 /// - `AXUIElement` `ForeignPtr`s NEVER cross thread boundaries and are NEVER cast to `Int64`.
 /// - Each application PID owns one `Actor AppExecState` whose serial thread creates, caches,
 ///   discovers, moves/resizes, focuses, and releases all `AXUIElement` handles for that PID.
@@ -16,6 +16,7 @@ use std.sync.{
 }
 use std.actor.{Actor, actorSpawn, actorSend, actorCall, actorAsk, actorStop}
 use std.task.{Task}
+use sys.ffi.{fnPtrRaw, fnPtrTyped}
 use util.{eqInt, eqI64, listContainsBy, listFindBy}
 use layout.{Rect, rectNew}
 use screen_geometry.{VisibleWindowCandidate, matchesVisibleWindow}
@@ -27,17 +28,17 @@ use macos.ffi.{
     kAXErrorSuccess, kAXErrorCannotComplete, kAXErrorInvalidUIElement, kAXErrorAPIDisabled,
     kDispatchTimeNow,
     cfAdopt, cfAdoptOpt, cfRetain, cfEqual, cfValueAsString, cfValueAsBool,
-    axCreateApplication, dispatchMainQueue, readPtrAt
+    axCreateApplication, dispatchMainQueue, readPtrAt, objcClassOpt
 }
 use macos.ax_io.{axValue, axCopyString, axCopyBool, axGetFrame, axSetFrameRaw, rawSetPosition, withoutAXAnimationsForApp}
 use macos.window_focus.{requestWindowFocus, raiseWindowOnly, activateRunningAppPid}
 use objc.{
-    objcClass, objcSel, objcAllocateClass, objcAddMethod, objcRegisterClass,
+    objcSel, objcAllocateClass, objcAddMethod, objcRegisterClass,
     nsString, withId, withAutoreleasePool
 }
 
-extern "object_getClass" def c_object_getClass(obj: Ptr): Ptr
-extern "objc_msgSend" def c_performOnMain(obj: Ptr, sel: Ptr, aSel: Ptr, arg: Ptr, wait: Bool): Void
+extern "object_getClass" def c_object_getClass(obj: Ptr): Option Ptr
+extern "objc_msgSend" def c_performOnMain(obj: Ptr, sel: Ptr, aSel: Ptr, arg: Option Ptr, wait: Bool): Void
 
 // ---------------------------------------------------------------------------
 // Main-thread dispatch bridge (Send-safe channel + ObjC main-thread wakeup)
@@ -80,19 +81,23 @@ def pumpMainExecImp(_self: Ptr, _cmd: Ptr): Void = withAutoreleasePool(() -> {
     }
 })
 
-pub def ensureTalusMainEventPumpRegistered(): Void = {
-    if (ptrIsNull(objcClass("TalusMainEventPump"))) {
-        let cls = objcAllocateClass("NSObject", "TalusMainEventPump");
-        if (!ptrIsNull(cls)) {
-            let meta = c_object_getClass(cls);
-            if (!ptrIsNull(meta)) {
-                let _ = objcAddMethod(meta, "pump", cFnPtr(pumpMainExecImp), "v@:");
-                ()
-            } else ();
-            objcRegisterClass(cls)
-        } else ()
-    } else ()
-}
+pub def ensureTalusMainEventPumpRegistered(): Void =
+    match objcClassOpt("TalusMainEventPump") {
+        Some(_) -> (),
+        None -> match objcAllocateClass("NSObject", "TalusMainEventPump") {
+            Some(cls) -> {
+                match c_object_getClass(cls) {
+                    Some(meta) -> {
+                        let _ = objcAddMethod(meta, "pump", fnPtrRaw(fnPtrTyped(pumpMainExecImp)), "v@:");
+                        ()
+                    },
+                    None -> (),
+                };
+                objcRegisterClass(cls)
+            },
+            None -> (),
+        },
+    }
 
 pub def setMainExecEventHandler(handler: ExecEvent -> Void): Void = {
     ensureTalusMainEventPumpRegistered();
@@ -102,10 +107,10 @@ pub def setMainExecEventHandler(handler: ExecEvent -> Void): Void = {
 /// Post an `ExecEvent` from any thread to the macOS main thread (100% Send-safe, zero Cell capture).
 pub def postMainExecEvent(ev: ExecEvent): Void = {
     let _ = chanSend(gMainExecChan, ev);
-    let cls = objcClass("TalusMainEventPump");
-    if (!ptrIsNull(cls)) {
-        c_performOnMain(cls, objcSel("performSelectorOnMainThread:withObject:waitUntilDone:"), objcSel("pump"), ptrNull(), false)
-    } else ()
+    match objcClassOpt("TalusMainEventPump") {
+        Some(cls) -> c_performOnMain(cls, objcSel("performSelectorOnMainThread:withObject:waitUntilDone:"), objcSel("pump"), None, false),
+        None -> (),
+    }
 }
 
 /// Drain any queued `ExecEvent`s synchronously on the current thread (used in headless unit tests).
@@ -122,7 +127,7 @@ pub def drainMainExecEventsSync(): Void = {
 
 def gDelayedSignalTags: Chan Int = chanUnbounded()
 
-def delayedSignalFromChanTramp(_ctx: Ptr): Void = {
+def delayedSignalFromChanTramp(_ctx: Option Ptr): Void = {
     match chanTryRecv(gDelayedSignalTags) {
         Some(tag) -> postMainExecEvent(ExecCustomSignal { tag: tag }),
         None -> (),
@@ -130,32 +135,34 @@ def delayedSignalFromChanTramp(_ctx: Ptr): Void = {
 }
 
 /// Schedule a delayed main-queue custom signal (`ExecCustomSignal { tag }`) after `delayMs`.
-pub def scheduleDelayedSignal(delayMs: Int, tag: Int): Void = {
-    let q = dispatchMainQueue();
-    if (!ptrIsNull(q)) {
-        let _ = chanSend(gDelayedSignalTags, tag);
-        let when = c_dispatch_time(kDispatchTimeNow(), intToI64(delayMs) * intToI64(1_000_000));
-        c_dispatch_after_f(when, q, ptrNull(), cFnPtr(delayedSignalFromChanTramp))
-    } else ()
-}
+pub def scheduleDelayedSignal(delayMs: Int, tag: Int): Void =
+    match dispatchMainQueue() {
+        Some(q) -> {
+            let _ = chanSend(gDelayedSignalTags, tag);
+            let when = c_dispatch_time(kDispatchTimeNow(), intToI64(delayMs) * intToI64(1_000_000));
+            c_dispatch_after_f(when, q, None, fnPtrRaw(fnPtrTyped(delayedSignalFromChanTramp)))
+        },
+        None -> (),
+    }
 
 def gDelayedPhase1Revs: Chan Int64 = chanUnbounded()
 
-def delayedPhase1FocusTramp(_ctx: Ptr): Void = {
+def delayedPhase1FocusTramp(_ctx: Option Ptr): Void = {
     match chanTryRecv(gDelayedPhase1Revs) {
         Some(rev) -> postMainExecEvent(ExecPhase1Focused { rev: rev }),
         None -> (),
     }
 }
 
-def schedulePhase1FocusFallback(delayMs: Int, rev: Int64): Void = {
-    let q = dispatchMainQueue();
-    if (!ptrIsNull(q)) {
-        let _ = chanSend(gDelayedPhase1Revs, rev);
-        let when = c_dispatch_time(kDispatchTimeNow(), intToI64(delayMs) * intToI64(1_000_000));
-        c_dispatch_after_f(when, q, ptrNull(), cFnPtr(delayedPhase1FocusTramp))
-    } else ()
-}
+def schedulePhase1FocusFallback(delayMs: Int, rev: Int64): Void =
+    match dispatchMainQueue() {
+        Some(q) -> {
+            let _ = chanSend(gDelayedPhase1Revs, rev);
+            let when = c_dispatch_time(kDispatchTimeNow(), intToI64(delayMs) * intToI64(1_000_000));
+            c_dispatch_after_f(when, q, None, fnPtrRaw(fnPtrTyped(delayedPhase1FocusTramp)))
+        },
+        None -> (),
+    }
 
 // ---------------------------------------------------------------------------
 // MainLoopUpdate (coalesces UI refreshes onto the next main-loop turn)
@@ -488,8 +495,10 @@ def discoverAppInActor(
                         let i = cellNew(0);
                         while (cellGet(i) < cnt) {
                             let idx = cellGet(i);
-                            let raw = c_CFArrayGetValueAtIndex(ap, intToI64(idx));
-                            if (!ptrIsNull(raw)) cellSet(rev, Cons(cfRetain(raw), cellGet(rev))) else ();
+                            match c_CFArrayGetValueAtIndex(ap, intToI64(idx)) {
+                                Some(raw) -> cellSet(rev, Cons(cfRetain(raw), cellGet(rev))),
+                                None -> (),
+                            };
                             cellSet(i, idx + 1)
                         };
                         listRev(cellGet(rev))

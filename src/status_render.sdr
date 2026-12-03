@@ -20,7 +20,7 @@ use status_markup.{
 }
 use macos.ffi.{
     CGPoint, CGSize, CGRect, cgPoint, cgSize, cgRect, cgToRect,
-    msgSendRect0, msgSendPoint1Point, msgSendPoint1Point1Ptr, msgSendRect1Rect
+    msgSend0Opt, msgSendRect0, msgSendPoint1Point, msgSendPoint1Point1OptPtr, msgSendRect1Rect
 }
 use macos.appkit.{
     kFontWeightMedium, kFontWeightSemibold,
@@ -49,22 +49,21 @@ pub def makeStatusIcon(): Id NSObject = {
 }
 
 /// Hit-test workspace index under current pointer using `NSEvent.mouseLocation` (never `NSApp.currentEvent.locationInWindow`).
-pub def statusWorkspaceIndexUnderPointer(buttonPtr: Ptr, regions: List StatusWorkspaceHitRegion): Option Int = {
-    if (ptrIsNull(buttonPtr)) None
-    else {
-        let winPtr = msgSend0(buttonPtr, objcSel("window"));
-        let cellPtr = msgSend0(buttonPtr, objcSel("cell"));
-        if (ptrIsNull(winPtr) || ptrIsNull(cellPtr)) None
-        else {
-            let bounds = msgSendRect0(buttonPtr, objcSel("bounds"));
-            let imageRect = msgSendRect1Rect(cellPtr, objcSel("imageRectForBounds:"), bounds);
-            let screenPt = nsEventMouseLocation();
-            let winPt = msgSendPoint1Point(winPtr, objcSel("convertPointFromScreen:"), screenPt);
-            let localPt = msgSendPoint1Point1Ptr(buttonPtr, objcSel("convertPoint:fromView:"), winPt, ptrNull());
-            statusWorkspaceIndex(localPt.x, localPt.y, cgToRect(bounds), cgToRect(imageRect), regions)
-        }
+pub def statusWorkspaceIndexUnderPointer(buttonOpt: Option Ptr, regions: List StatusWorkspaceHitRegion): Option Int =
+    match buttonOpt {
+        None -> None,
+        Some(buttonPtr) -> match (msgSend0Opt(buttonPtr, objcSel("window")), msgSend0Opt(buttonPtr, objcSel("cell"))) {
+            (Some(winPtr), Some(cellPtr)) -> {
+                let bounds = msgSendRect0(buttonPtr, objcSel("bounds"));
+                let imageRect = msgSendRect1Rect(cellPtr, objcSel("imageRectForBounds:"), bounds);
+                let screenPt = nsEventMouseLocation();
+                let winPt = msgSendPoint1Point(winPtr, objcSel("convertPointFromScreen:"), screenPt);
+                let localPt = msgSendPoint1Point1OptPtr(buttonPtr, objcSel("convertPoint:fromView:"), winPt, None);
+                statusWorkspaceIndex(localPt.x, localPt.y, cgToRect(bounds), cgToRect(imageRect), regions)
+            },
+            _ -> None,
+        },
     }
-}
 
 pub data StatusRenderOutput {
     StatusRenderOutput {

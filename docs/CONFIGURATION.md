@@ -1,6 +1,6 @@
 # Configuration Reference (`~/.talus.toml`)
 
-Every key in Talus's configuration is optional; omitted fields fall back to their defaults. All validation bounds below match `src/config.gsa` verbatim.
+Every key in Talus's configuration is optional; omitted fields fall back to their defaults. All validation bounds below match `src/config.sdr` verbatim.
 
 ## File Resolution Precedence
 

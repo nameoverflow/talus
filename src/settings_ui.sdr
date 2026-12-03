@@ -1,4 +1,4 @@
-/// Pure-Geisha AppKit 4-tab Settings Window (`通用` / `快捷键与布局` / `应用规则` / `菜单栏`),
+/// Pure-Sidra AppKit 4-tab Settings Window (`通用` / `快捷键与布局` / `应用规则` / `菜单栏`),
 /// `SettingsViewModel` with auto-save debounce & validation, live tiling + menu-bar previews,
 /// and offline high-DPI preview renderer (`--render-previews`).
 
@@ -30,6 +30,7 @@ use status_markup.{SpaceEntry, StatusValues, templateStatusParts}
 use status_render.{renderConfiguredStatus}
 use macos.ffi.{
     CGSize, CGRect, cgSize, cgRect,
+    msgSend0Opt, msgSend1PtrOpt, msgSendVoid1OptPtr,
     msgSendRect0, msgSendVoid1Rect, msgSendVoid1Size,
     msgSend1Rect1I641I641Bool, msgSend1Rect
 }
@@ -59,7 +60,7 @@ use macos.appkit.{
 
 // Hoisted ScopedPtr objc_msgSend helpers
 extern "objc_msgSend" def c_setTitleP(o: Ptr, s: Ptr, t: ScopedPtr): Void
-extern "objc_msgSend" def c_fileUrl(cls: Ptr, s: Ptr, p: ScopedPtr): Ptr
+extern "objc_msgSend" def c_fileUrl(cls: Ptr, s: Ptr, p: ScopedPtr): Option Ptr
 extern "objc_msgSend" def c_setTitleP2(o: Ptr, s: Ptr, t: ScopedPtr): Void
 extern "objc_msgSend" def c_menuInit(o: Ptr, s: Ptr, t: ScopedPtr): Ptr
 extern "objc_msgSend" def c_winTitle(o: Ptr, s: Ptr, t: ScopedPtr): Void
@@ -606,22 +607,25 @@ def pickAppBundleId(): Option String = {
     msgSendVoid1Bool(panel, objcSel("setCanChooseDirectories:"), false);
     msgSendVoid1Bool(panel, objcSel("setCanChooseFiles:"), true);
     let appsDir = nsString("/Applications");
-    let dirUrl = withId(appsDir, (ap) -> {
+    let dirUrlOpt = withId(appsDir, (ap) -> {
         c_fileUrl(objcClass("NSURL"), objcSel("fileURLWithPath:"), ap)
     });
-    if (!ptrIsNull(dirUrl)) msgSendVoid1Ptr(panel, objcSel("setDirectoryURL:"), dirUrl) else ();
+    match dirUrlOpt {
+        Some(dirUrl) -> msgSendVoid1Ptr(panel, objcSel("setDirectoryURL:"), dirUrl),
+        None -> (),
+    };
     let res = i64ToInt(msgSendI64_0(panel, objcSel("runModal")));
     if (res != 1) None
     else {
-        let url = msgSend0(panel, objcSel("URL"));
-        if (ptrIsNull(url)) None
-        else {
-            let bundle = msgSend1Ptr(objcClass("NSBundle"), objcSel("bundleWithURL:"), url);
-            if (ptrIsNull(bundle)) None
-            else {
-                let bid = fromNSStringPtr(msgSend0(bundle, objcSel("bundleIdentifier")));
-                if (strLen(bid) > 0) Some(bid) else None
-            }
+        match msgSend0Opt(panel, objcSel("URL")) {
+            None -> None,
+            Some(url) -> match msgSend1PtrOpt(objcClass("NSBundle"), objcSel("bundleWithURL:"), url) {
+                None -> None,
+                Some(bundle) -> {
+                    let bid = fromNSStringPtr(msgSend0Opt(bundle, objcSel("bundleIdentifier")));
+                    if (strLen(bid) > 0) Some(bid) else None
+                },
+            },
         }
     }
 }
@@ -639,11 +643,12 @@ def pickExecutableFile(): Option String = {
     let res = i64ToInt(msgSendI64_0(panel, objcSel("runModal")));
     if (res != 1) None
     else {
-        let url = msgSend0(panel, objcSel("URL"));
-        if (ptrIsNull(url)) None
-        else {
-            let p = fromNSStringPtr(msgSend0(url, objcSel("path")));
-            if (strLen(p) > 0) Some(p) else None
+        match msgSend0Opt(panel, objcSel("URL")) {
+            None -> None,
+            Some(url) -> {
+                let p = fromNSStringPtr(msgSend0Opt(url, objcSel("path")));
+                if (strLen(p) > 0) Some(p) else None
+            },
         }
     }
 }
@@ -763,10 +768,10 @@ pub data SettingsWindowController {
     SettingsWindowController {
         viewModel: SettingsViewModel,
         window: Cell (Option (Id NSObject)),
-        tabSegment: Cell Ptr,
-        scrollView: Cell Ptr,
-        bannerLabel: Cell Ptr,
-        validationLabel: Cell Ptr,
+        tabSegment: Cell (Option Ptr),
+        scrollView: Cell (Option Ptr),
+        bannerLabel: Cell (Option Ptr),
+        validationLabel: Cell (Option Ptr),
         bag: UIRetainBag,
         chromeBag: UIRetainBag,
         onClose: Cell (Option (() -> Void)),
@@ -776,44 +781,45 @@ pub data SettingsWindowController {
 
 def installEditMenuIfNeeded(): Void = {
     let app = nsAppShared();
-    let existing = msgSend0(app, objcSel("mainMenu"));
-    if (ptrIsNull(existing)) {
-        let mainMenu = msgSend0(msgSend0(objcClass("NSMenu"), objcSel("alloc")), objcSel("init"));
-        let appItem = msgSend0(msgSend0(objcClass("NSMenuItem"), objcSel("alloc")), objcSel("init"));
-        let appSub = msgSend0(msgSend0(objcClass("NSMenu"), objcSel("alloc")), objcSel("init"));
-        nsMenuAddItem(appSub, makeMenuItemWithSelector("关闭窗口", "w", "performClose:"));
-        nsMenuAddSeparator(appSub);
-        nsMenuAddItem(appSub, makeMenuItemWithSelector("退出 Talus", "q", "terminate:"));
-        msgSendVoid1Ptr(appItem, objcSel("setSubmenu:"), appSub);
-        msgSendVoid1Ptr(mainMenu, objcSel("addItem:"), appItem);
+    match msgSend0Opt(app, objcSel("mainMenu")) {
+        Some(_) -> (),
+        None -> {
+            let mainMenu = msgSend0(msgSend0(objcClass("NSMenu"), objcSel("alloc")), objcSel("init"));
+            let appItem = msgSend0(msgSend0(objcClass("NSMenuItem"), objcSel("alloc")), objcSel("init"));
+            let appSub = msgSend0(msgSend0(objcClass("NSMenu"), objcSel("alloc")), objcSel("init"));
+            nsMenuAddItem(appSub, makeMenuItemWithSelector("关闭窗口", "w", "performClose:"));
+            nsMenuAddSeparator(appSub);
+            nsMenuAddItem(appSub, makeMenuItemWithSelector("退出 Talus", "q", "terminate:"));
+            msgSendVoid1Ptr(appItem, objcSel("setSubmenu:"), appSub);
+            msgSendVoid1Ptr(mainMenu, objcSel("addItem:"), appItem);
 
-        let editItem = msgSend0(msgSend0(objcClass("NSMenuItem"), objcSel("alloc")), objcSel("init"));
-        let editTitle = nsString("编辑");
-        let editSub = withId(editTitle, (ep) -> {
-            c_menuInit(msgSend0(objcClass("NSMenu"), objcSel("alloc")), objcSel("initWithTitle:"), ep)
-        });
-        nsMenuAddItem(editSub, makeMenuItemWithSelector("撤销", "z", "undo:"));
-        nsMenuAddItem(editSub, makeMenuItemWithSelector("重做", "Z", "redo:"));
-        nsMenuAddSeparator(editSub);
-        nsMenuAddItem(editSub, makeMenuItemWithSelector("剪切", "x", "cut:"));
-        nsMenuAddItem(editSub, makeMenuItemWithSelector("拷贝", "c", "copy:"));
-        nsMenuAddItem(editSub, makeMenuItemWithSelector("粘贴", "v", "paste:"));
-        nsMenuAddItem(editSub, makeMenuItemWithSelector("全选", "a", "selectAll:"));
-        msgSendVoid1Ptr(editItem, objcSel("setSubmenu:"), editSub);
-        msgSendVoid1Ptr(mainMenu, objcSel("addItem:"), editItem);
+            let editItem = msgSend0(msgSend0(objcClass("NSMenuItem"), objcSel("alloc")), objcSel("init"));
+            let editTitle = nsString("编辑");
+            let editSub = withId(editTitle, (ep) -> {
+                c_menuInit(msgSend0(objcClass("NSMenu"), objcSel("alloc")), objcSel("initWithTitle:"), ep)
+            });
+            nsMenuAddItem(editSub, makeMenuItemWithSelector("撤销", "z", "undo:"));
+            nsMenuAddItem(editSub, makeMenuItemWithSelector("重做", "Z", "redo:"));
+            nsMenuAddSeparator(editSub);
+            nsMenuAddItem(editSub, makeMenuItemWithSelector("剪切", "x", "cut:"));
+            nsMenuAddItem(editSub, makeMenuItemWithSelector("拷贝", "c", "copy:"));
+            nsMenuAddItem(editSub, makeMenuItemWithSelector("粘贴", "v", "paste:"));
+            nsMenuAddItem(editSub, makeMenuItemWithSelector("全选", "a", "selectAll:"));
+            msgSendVoid1Ptr(editItem, objcSel("setSubmenu:"), editSub);
+            msgSendVoid1Ptr(mainMenu, objcSel("addItem:"), editItem);
 
-        msgSendVoid1Ptr(app, objcSel("setMainMenu:"), mainMenu)
-    } else ()
+            msgSendVoid1Ptr(app, objcSel("setMainMenu:"), mainMenu)
+        },
+    }
 }
 
 def updateBannerLabels(ctrl: SettingsWindowController): Void = {
-    let bPtr = cellGet(ctrl.bannerLabel);
-    let vPtr = cellGet(ctrl.validationLabel);
-    if (!ptrIsNull(bPtr)) {
-        textFieldSetStringValue(bPtr, cellGet(ctrl.viewModel.statusBanner))
-    } else ();
-    if (!ptrIsNull(vPtr)) {
-        match cellGet(ctrl.viewModel.validationMessage) {
+    match cellGet(ctrl.bannerLabel) {
+        Some(bPtr) -> textFieldSetStringValue(bPtr, cellGet(ctrl.viewModel.statusBanner)),
+        None -> (),
+    };
+    match cellGet(ctrl.validationLabel) {
+        Some(vPtr) -> match cellGet(ctrl.viewModel.validationMessage) {
             Some(err) -> {
                 textFieldSetStringValue(vPtr, "⚠ " + err);
                 msgSendVoid1Bool(vPtr, objcSel("setHidden:"), false)
@@ -822,8 +828,9 @@ def updateBannerLabels(ctrl: SettingsWindowController): Void = {
                 textFieldSetStringValue(vPtr, "");
                 msgSendVoid1Bool(vPtr, objcSel("setHidden:"), true)
             },
-        }
-    } else ()
+        },
+        None -> (),
+    }
 }
 
 // Forward-ish tab builders (in dependency order before rebuildActiveTab)
@@ -1356,39 +1363,40 @@ def buildStatusTab(ctrl: SettingsWindowController, bag: UIRetainBag, width: Floa
     docId
 }
 
-pub def settingsRebuildActiveTab(ctrl: SettingsWindowController): Void = {
-    let sv = cellGet(ctrl.scrollView);
-    if (!ptrIsNull(sv)) {
-        cellSet(ctrl.bag.items, Nil);
-        let bounds = msgSendRect0(sv, objcSel("bounds"));
-        let w = maxFloat(600.0, bounds.size.w);
-        let dark = nsAppearanceIsDark(sv);
-        match cellGet(ctrl.window) {
-            Some(winId) -> {
-                let root = msgSend0(idPtrKept(ctrl.chromeBag, winId), objcSel("contentView"));
-                if (!ptrIsNull(root)) {
-                    let winBg = if (dark) nsColorSRGB(0.118, 0.118, 0.125, 1.0) else nsColorSRGB(0.955, 0.955, 0.962, 1.0);
-                    nsViewSetLayerStyle(root, Some(winBg), None, 0.0, 0.0)
-                } else ()
-            },
-            None -> (),
-        };
-        let rebuild = () -> settingsRebuildActiveTab(ctrl);
-        let docId = match cellGet(ctrl.viewModel.selectedTab) {
-            TabGeneral -> buildGeneralTab(ctrl, ctrl.bag, w, dark, rebuild),
-            TabLayout -> buildLayoutTab(ctrl, ctrl.bag, w, dark, rebuild),
-            TabRules -> buildRulesTab(ctrl, ctrl.bag, w, dark, rebuild),
-            TabStatus -> buildStatusTab(ctrl, ctrl.bag, w, dark, rebuild),
-        };
-        let docPtr = idPtrKept(ctrl.bag, docId);
-        msgSendVoid1Ptr(sv, objcSel("setDocumentView:"), docPtr);
-        let segPtr = cellGet(ctrl.tabSegment);
-        if (!ptrIsNull(segPtr)) {
-            msgSendVoid1I64(segPtr, objcSel("setSelectedSegment:"), intToI64(settingsTabIndex(cellGet(ctrl.viewModel.selectedTab))))
-        } else ();
-        updateBannerLabels(ctrl)
-    } else ()
-}
+pub def settingsRebuildActiveTab(ctrl: SettingsWindowController): Void =
+    match cellGet(ctrl.scrollView) {
+        None -> (),
+        Some(sv) -> {
+            cellSet(ctrl.bag.items, Nil);
+            let bounds = msgSendRect0(sv, objcSel("bounds"));
+            let w = maxFloat(600.0, bounds.size.w);
+            let dark = nsAppearanceIsDark(sv);
+            match cellGet(ctrl.window) {
+                Some(winId) -> match msgSend0Opt(idPtrKept(ctrl.chromeBag, winId), objcSel("contentView")) {
+                    Some(root) -> {
+                        let winBg = if (dark) nsColorSRGB(0.118, 0.118, 0.125, 1.0) else nsColorSRGB(0.955, 0.955, 0.962, 1.0);
+                        nsViewSetLayerStyle(root, Some(winBg), None, 0.0, 0.0)
+                    },
+                    None -> (),
+                },
+                None -> (),
+            };
+            let rebuild = () -> settingsRebuildActiveTab(ctrl);
+            let docId = match cellGet(ctrl.viewModel.selectedTab) {
+                TabGeneral -> buildGeneralTab(ctrl, ctrl.bag, w, dark, rebuild),
+                TabLayout -> buildLayoutTab(ctrl, ctrl.bag, w, dark, rebuild),
+                TabRules -> buildRulesTab(ctrl, ctrl.bag, w, dark, rebuild),
+                TabStatus -> buildStatusTab(ctrl, ctrl.bag, w, dark, rebuild),
+            };
+            let docPtr = idPtrKept(ctrl.bag, docId);
+            msgSendVoid1Ptr(sv, objcSel("setDocumentView:"), docPtr);
+            match cellGet(ctrl.tabSegment) {
+                Some(segPtr) -> msgSendVoid1I64(segPtr, objcSel("setSelectedSegment:"), intToI64(settingsTabIndex(cellGet(ctrl.viewModel.selectedTab)))),
+                None -> (),
+            };
+            updateBannerLabels(ctrl)
+        },
+    }
 
 pub def settingsControllerNew(
     cfg: Configuration,
@@ -1401,10 +1409,10 @@ pub def settingsControllerNew(
     let ctrl = SettingsWindowController {
         viewModel: vm,
         window: cellNew(None),
-        tabSegment: cellNew(ptrNull()),
-        scrollView: cellNew(ptrNull()),
-        bannerLabel: cellNew(ptrNull()),
-        validationLabel: cellNew(ptrNull()),
+        tabSegment: cellNew(None),
+        scrollView: cellNew(None),
+        bannerLabel: cellNew(None),
+        validationLabel: cellNew(None),
         bag: retainBagNew(),
         chromeBag: retainBagNew(),
         onClose: cellNew(None),
@@ -1465,7 +1473,7 @@ def ensureWindowCreated(ctrl: SettingsWindowController): Ptr = {
             ));
             msgSendVoid1I64(seg, objcSel("setAutoresizingMask:"), intToI64(5)); // flex left+right
             nsViewAddSubview(root, seg);
-            cellSet(ctrl.tabSegment, seg);
+            cellSet(ctrl.tabSegment, Some(seg));
 
             // Hairline separator below header
             let sepTop = idPtrKept(ctrl.chromeBag, makeFlippedView(cgRect(0.0, 52.0, 640.0, 1.0)));
@@ -1481,7 +1489,7 @@ def ensureWindowCreated(ctrl: SettingsWindowController): Ptr = {
             msgSendVoid1Bool(sv, objcSel("setDrawsBackground:"), false);
             msgSendVoid1I64(sv, objcSel("setAutoresizingMask:"), intToI64(18)); // width + height sizable
             nsViewAddSubview(root, sv);
-            cellSet(ctrl.scrollView, sv);
+            cellSet(ctrl.scrollView, Some(sv));
 
             // Hairline separator above footer
             let sepBot = idPtrKept(ctrl.chromeBag, makeFlippedView(cgRect(0.0, 636.0, 640.0, 1.0)));
@@ -1493,13 +1501,13 @@ def ensureWindowCreated(ctrl: SettingsWindowController): Ptr = {
             let banner = idPtrKept(ctrl.chromeBag, makeLabel(cellGet(ctrl.viewModel.statusBanner), cgRect(18.0, 650.0, 380.0, 18.0), nsFontSystem(11.5, kFontWeightRegular()), nsColorSecondaryLabel()));
             msgSendVoid1I64(banner, objcSel("setAutoresizingMask:"), intToI64(10));
             nsViewAddSubview(root, banner);
-            cellSet(ctrl.bannerLabel, banner);
+            cellSet(ctrl.bannerLabel, Some(banner));
 
             let valLbl = idPtrKept(ctrl.chromeBag, makeLabel("", cgRect(404.0, 650.0, 218.0, 18.0), nsFontSystem(11.5, kFontWeightMedium()), nsColorSystemRed()));
             msgSendVoid1Bool(valLbl, objcSel("setHidden:"), true);
             msgSendVoid1I64(valLbl, objcSel("setAutoresizingMask:"), intToI64(9));
             nsViewAddSubview(root, valLbl);
-            cellSet(ctrl.validationLabel, valLbl);
+            cellSet(ctrl.validationLabel, Some(valLbl));
 
             settingsRebuildActiveTab(ctrl);
             rawWin
@@ -1514,7 +1522,7 @@ pub def settingsControllerShow(ctrl: SettingsWindowController): Void = {
     settingsRebuildActiveTab(ctrl);
     let app = nsAppShared();
     msgSendVoid1Bool(app, objcSel("activateIgnoringOtherApps:"), true);
-    msgSendVoid1Ptr(win, objcSel("makeKeyAndOrderFront:"), ptrNull())
+    msgSendVoid1OptPtr(win, objcSel("makeKeyAndOrderFront:"), None)
 }
 
 /// Offline high-DPI preview renderer for all 4 Settings tabs (light & dark), invoked by `--render-previews <dir>`.

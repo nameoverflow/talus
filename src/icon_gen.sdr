@@ -1,9 +1,10 @@
-/// Pure Geisha app icon generator (replaces `Scripts/DrawAppIcon.swift`).
+/// Pure Sidra app icon generator (replaces `Scripts/DrawAppIcon.swift`).
 /// Draws Talus's 1024x1024 vector mark (midnight-blue rounded square, diagonal glint,
 /// master + two stacked gradient tiles, terracotta indicator) and writes a PNG.
 
+use std.option.{Some, None}
 use objc.{objcClass, objcSel, withAutoreleasePool, msgSend0, msgSendVoid0}
-use macos.ffi.{CGPoint, CGRect, cgPoint, cgRect, msgSend1Ptr1Ptr}
+use macos.ffi.{CGPoint, CGRect, cgPoint, cgRect, msgSend1Ptr1PtrOpt}
 use macos.appkit.{
     nsColorSRGB, nsColorSetFill, nsColorSetStroke,
     nsBezierRoundedRect, nsBezierFill, nsBezierStroke, nsBezierSetLineWidth,
@@ -23,17 +24,16 @@ def hexColor(hex: Int, alpha: Float): Ptr = {
     nsColorSRGB(r, g, b, alpha)
 }
 
-def fillGradient(path: Ptr, topHex: Int, bottomHex: Int, angle: Float): Void = {
-    let grad = msgSend1Ptr1Ptr(
+def fillGradient(path: Ptr, topHex: Int, bottomHex: Int, angle: Float): Void =
+    match msgSend1Ptr1PtrOpt(
         msgSend0(objcClass("NSGradient"), objcSel("alloc")),
         objcSel("initWithStartingColor:endingColor:"),
         hexColor(bottomHex, 1.0),
         hexColor(topHex, 1.0)
-    );
-    if (!ptrIsNull(grad)) {
-        c_gradDrawInPath(grad, objcSel("drawInBezierPath:angle:"), path, angle)
-    } else ()
-}
+    ) {
+        Some(grad) -> c_gradDrawInPath(grad, objcSel("drawInBezierPath:angle:"), path, angle),
+        None -> (),
+    }
 
 def drawTile(x: Float, y: Float, w: Float, h: Float, topHex: Int, bottomHex: Int): Void = {
     let tile = nsBezierRoundedRect(cgRect(x, y, w, h), 40.0, 40.0);

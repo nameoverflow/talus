@@ -3,13 +3,14 @@
 
 use std.option.{Option, Some, None}
 use std.list.{listRev}
+use sys.ffi.{fnPtrRaw, fnPtrTyped}
 use objc.{
     Id, NSObject, NSString,
     objcClass, objcSel, idRetain, idAdopt, idRetainOpt, idAdoptOpt,
     withId, withAutoreleasePool, nsString, fromNSString, fromNSStringPtr,
     objcAllocateClass, objcAddMethod, objcRegisterClass,
-    objcSetAssocHandle, objcGetAssocHandle,
-    objcBlock0, objcBlock1Ptr, objcBlockCustom, objcBlockHandle,
+    objcAttachPinned, objcGetAssocPinned,
+    objcBlock0, objcBlock1Ptr, objcBlockCustom,
     msgSend0, msgSend1Ptr, msgSend2Ptr, msgSend3Ptr,
     msgSend1Int, msgSend1I64, msgSend1Float, msgSend1Bool,
     msgSendVoid0, msgSendVoid1Ptr, msgSendVoid2Ptr, msgSendVoid1Int, msgSendVoid1I64, msgSendVoid1Bool, msgSendVoid1Float,
@@ -19,7 +20,7 @@ use layout.{Rect, rectNew}
 use manager.{ScreenSpec}
 use macos.ffi.{
     CGPoint, CGSize, CGRect, cgPoint, cgSize, cgRect, rectToCG, cgToRect,
-    resolveGlobalPtr,
+    resolveGlobalPtr, objcClassOpt, msgSend0Opt, msgSend1Float1FloatOpt,
     msgSendRect0, msgSendSize0, msgSendPoint0, msgSendPoint1Point, msgSendPoint1Point1Ptr,
     msgSendRect1Rect, msgSend1Rect, msgSendVoid1Rect, msgSendVoid1Size, msgSendVoid1Point,
     msgSend1Rect2Float, msgSend1Size1Bool1Ptr, msgSend1Float1Float, msgSend4Float,
@@ -33,25 +34,25 @@ use macos.ffi.{
 }
 
 // Hoisted ScopedPtr-typed objc_msgSend helpers
-extern "objc_msgSend" def c_fontName(cls: Ptr, sel: Ptr, n: ScopedPtr, s: Float): Ptr
+extern "objc_msgSend" def c_fontName(cls: Ptr, sel: Ptr, n: ScopedPtr, s: Float): Option Ptr
 extern "objc_msgSend" def c_setT(o: ScopedPtr, s: Ptr, b: Bool): Void
 extern "objc_msgSend" def c_setD(o: ScopedPtr, s: Ptr, d: ScopedPtr): Void
 extern "objc_msgSend" def c_sz(o: ScopedPtr, s: Ptr): CGSize
-extern "objc_msgSend" def c_sym(cls: Ptr, sel: Ptr, n: ScopedPtr, d: Ptr): Ptr
-extern "objc_msgSend" def c_wsc(o: ScopedPtr, s: Ptr, c: Ptr): Ptr
+extern "objc_msgSend" def c_sym(cls: Ptr, sel: Ptr, n: ScopedPtr, d: Option Ptr): Option Ptr
+extern "objc_msgSend" def c_wsc(o: ScopedPtr, s: Ptr, c: Ptr): Option Ptr
 extern "objc_msgSend" def c_draw(o: ScopedPtr, s: Ptr, d: CGRect, src: CGRect, opA: Int64, fr: Float): Void
 extern "objc_msgSend" def c_szAttr(o: ScopedPtr, s: Ptr, a: Ptr): CGSize
 extern "objc_msgSend" def c_drawAt(o: ScopedPtr, s: Ptr, pt: CGPoint, a: Ptr): Void
 extern "objc_msgSend" def c_initRep(
- obj: Ptr, sel: Ptr, planes: Ptr, pw: Int64, ph: Int64, bps: Int64, spp: Int64, hasAlpha: Bool, isPlanar: Bool, cs: ScopedPtr, bpr: Int64, bpp: Int64 ): Ptr
+ obj: Ptr, sel: Ptr, planes: Option Ptr, pw: Int64, ph: Int64, bps: Int64, spp: Int64, hasAlpha: Bool, isPlanar: Bool, cs: ScopedPtr, bpr: Int64, bpp: Int64 ): Option Ptr
 extern "objc_msgSend" def c_setSz(o: ScopedPtr, s: Ptr, sz: CGSize): Void
 extern "objc_msgSend" def c_cache(v: Ptr, s: Ptr, r: CGRect, repP: ScopedPtr): Void
-extern "objc_msgSend" def c_repUsing(o: ScopedPtr, s: Ptr, ftype: Int64, props: Ptr): Ptr
+extern "objc_msgSend" def c_repUsing(o: ScopedPtr, s: Ptr, ftype: Int64, props: Ptr): Option Ptr
 extern "objc_msgSend" def c_writeToFile(d: Ptr, s: Ptr, p: ScopedPtr, atom: Bool): Bool
 extern "objc_msgSend" def c_initRep2(
- obj: Ptr, sel: Ptr, planes: Ptr, pw: Int64, ph: Int64, bps: Int64, spp: Int64, hasAlpha: Bool, isPlanar: Bool, cs: ScopedPtr, bpr: Int64, bpp: Int64 ): Ptr
-extern "objc_msgSend" def c_ctxFromRep(c: Ptr, s: Ptr, r: ScopedPtr): Ptr
-extern "objc_msgSend" def c_repUsing2(o: ScopedPtr, s: Ptr, ftype: Int64, props: Ptr): Ptr
+ obj: Ptr, sel: Ptr, planes: Option Ptr, pw: Int64, ph: Int64, bps: Int64, spp: Int64, hasAlpha: Bool, isPlanar: Bool, cs: ScopedPtr, bpr: Int64, bpp: Int64 ): Option Ptr
+extern "objc_msgSend" def c_ctxFromRep(c: Ptr, s: Ptr, r: ScopedPtr): Option Ptr
+extern "objc_msgSend" def c_repUsing2(o: ScopedPtr, s: Ptr, ftype: Int64, props: Ptr): Option Ptr
 extern "objc_msgSend" def c_writeToFile2(d: Ptr, s: Ptr, p: ScopedPtr, atom: Bool): Bool
 extern "objc_msgSend" def c_lbl(cls: Ptr, sel: Ptr, s: ScopedPtr): Ptr
 extern "objc_msgSend" def c_sv(o: Ptr, s: Ptr, v: ScopedPtr): Void
@@ -67,7 +68,7 @@ extern "objc_msgSend" def c_seg(cls: Ptr, sel: Ptr, lbs: Ptr, mode: Int64, tg: S
 extern "objc_msgSend" def c_sld(cls: Ptr, sel: Ptr, v: Float, lo: Float, hi: Float, tg: ScopedPtr, act: Ptr): Ptr
 extern "objc_msgSend" def c_setImg(o: Ptr, s: Ptr, i: ScopedPtr): Void
 extern "objc_msgSend" def c_setImg2(o: Ptr, s: Ptr, i: ScopedPtr): Void
-extern "objc_msgSend" def c_mi(o: Ptr, s: Ptr, t: ScopedPtr, a: Ptr, k: ScopedPtr): Ptr
+extern "objc_msgSend" def c_mi(o: Ptr, s: Ptr, t: ScopedPtr, a: Option Ptr, k: ScopedPtr): Ptr
 extern "objc_msgSend" def c_setTgt3(o: Ptr, s: Ptr, t: ScopedPtr): Void
 extern "objc_msgSend" def c_mi2(o: Ptr, s: Ptr, t: ScopedPtr, a: Ptr, k: ScopedPtr): Ptr
 extern "objc_msgSend" def c_addMI(m: Ptr, s: Ptr, it: ScopedPtr): Void
@@ -128,10 +129,7 @@ pub def nsFontMonospaced(size: Float, weight: Float): Ptr =
 
 pub def nsFontByName(name: String, size: Float): Option Ptr = {
     let ns = nsString(name);
-    let f = withId(ns, (np) -> {
-        c_fontName(objcClass("NSFont"), objcSel("fontWithName:size:"), np, size)
-    });
-    if (ptrIsNull(f)) None else Some(f)
+    withId(ns, (np) -> c_fontName(objcClass("NSFont"), objcSel("fontWithName:size:"), np, size))
 }
 
 pub def nsFontCapHeight(font: Ptr): Float = msgSendFloat0(font, objcSel("capHeight"))
@@ -167,14 +165,16 @@ pub def nsDrawRoundedRectStroke(x: Float, y: Float, w: Float, h: Float, r: Float
 // NSImage (vector drawing handler, SF Symbols, PNG export)
 // ---------------------------------------------------------------------------
 
+extern noalloc "sdr_objc_block_get_handle" def c_block_get_image_draw(blk: Ptr): GCHandle (CGRect -> Bool)
+
 def imageDrawBlockInvoke(blk: Ptr, dstRect: CGRect): Bool = {
-    let f: CGRect -> Bool = gcHandleGet(objcBlockHandle(blk));
+    let f = sys.gc.deref(c_block_get_image_draw(blk));
     f(dstRect)
 }
 
 /// Create a vector `NSImage` using `+[NSImage imageWithSize:flipped:drawingHandler:]`.
 pub def nsImageDraw(w: Float, h: Float, flipped: Bool, drawFn: CGRect -> Bool): Id NSObject = {
-    let blk = objcBlockCustom(cFnPtr(imageDrawBlockInvoke), gcHandleNew(drawFn));
+    let blk = objcBlockCustom(fnPtrRaw(fnPtrTyped(imageDrawBlockInvoke)), sys.gc.raw(sys.gc.pin(drawFn)));
     let raw = withForeignPtr(blk, (bp) ->
         msgSend1Size1Bool1Ptr(objcClass("NSImage"), objcSel("imageWithSize:flipped:drawingHandler:"), cgSize(w, h), flipped, bp)
     );
@@ -201,25 +201,22 @@ pub def nsImageSize(img: Id NSObject): CGSize =
 pub def nsImageSystemSymbol(name: String): Option (Id NSObject) = {
     let ns = nsString(name);
     let raw = withId(ns, (np) -> {
-        c_sym(objcClass("NSImage"), objcSel("imageWithSystemSymbolName:accessibilityDescription:"), np, ptrNull())
+        c_sym(objcClass("NSImage"), objcSel("imageWithSystemSymbolName:accessibilityDescription:"), np, None)
     });
     idRetainOpt(raw)
 }
 
-pub def nsImageWithSymbolConfig(img: Id NSObject, pointSize: Float, weight: Float): Option (Id NSObject) = {
-    let cfgCls = objcClass("NSImageSymbolConfiguration");
-    if (ptrIsNull(cfgCls)) None
-    else {
-        let cfg = msgSend1Float1Float(cfgCls, objcSel("configurationWithPointSize:weight:"), pointSize, weight);
-        if (ptrIsNull(cfg)) None
-        else {
-            let raw = withId(img, (ip) -> {
-                c_wsc(ip, objcSel("imageWithSymbolConfiguration:"), cfg)
-            });
-            idRetainOpt(raw)
-        }
+pub def nsImageWithSymbolConfig(img: Id NSObject, pointSize: Float, weight: Float): Option (Id NSObject) =
+    match objcClassOpt("NSImageSymbolConfiguration") {
+        None -> None,
+        Some(cfgCls) -> match msgSend1Float1FloatOpt(cfgCls, objcSel("configurationWithPointSize:weight:"), pointSize, weight) {
+            None -> None,
+            Some(cfg) -> {
+                let raw = withId(img, (ip) -> c_wsc(ip, objcSel("imageWithSymbolConfiguration:"), cfg));
+                idRetainOpt(raw)
+            },
+        },
     }
-}
 
 pub def nsImageDrawInRect(img: Id NSObject, dst: CGRect, op: Int64, fraction: Float): Void =
     withId(img, (ip) -> {
@@ -232,18 +229,13 @@ pub def nsImageDrawInRect(img: Id NSObject, dst: CGRect, op: Int64, fraction: Fl
 
 def makeFontAttrsDict(font: Ptr, colorOpt: Option Ptr): Ptr = {
     let d = msgSend0(objcClass("NSMutableDictionary"), objcSel("dictionary"));
-    let kFont = resolveGlobalPtr("NSFontAttributeName");
-    if (!ptrIsNull(kFont) && !ptrIsNull(font)) {
-        msgSendVoid2Ptr(d, objcSel("setObject:forKey:"), font, kFont)
-    } else ();
-    match colorOpt {
-        Some(c) -> {
-            let kFg = resolveGlobalPtr("NSForegroundColorAttributeName");
-            if (!ptrIsNull(kFg) && !ptrIsNull(c)) {
-                msgSendVoid2Ptr(d, objcSel("setObject:forKey:"), c, kFg)
-            } else ()
-        },
+    match resolveGlobalPtr("NSFontAttributeName") {
+        Some(kFont) -> msgSendVoid2Ptr(d, objcSel("setObject:forKey:"), font, kFont),
         None -> (),
+    };
+    match (colorOpt, resolveGlobalPtr("NSForegroundColorAttributeName")) {
+        (Some(c), Some(kFg)) -> msgSendVoid2Ptr(d, objcSel("setObject:forKey:"), c, kFg),
+        _ -> (),
     };
     d
 }
@@ -304,23 +296,25 @@ pub def collectScreenDescriptors(): (List ScreenSpec, Float) = {
     }
 }
 
-pub def nsScreenForId(screenId: Int): Ptr = {
+pub def nsScreenForId(screenId: Int): Option Ptr = {
     let screens = msgSend0(objcClass("NSScreen"), objcSel("screens"));
     let n = nsArrayCount(screens);
-    let found = cellNew(ptrNull());
+    let found: Cell (Option Ptr) = cellNew(None);
     let i = cellNew(0);
-    while (cellGet(i) < n && ptrIsNull(cellGet(found))) {
+    while (cellGet(i) < n && (match cellGet(found) { None -> true, Some(_) -> false })) {
         let idx = cellGet(i);
         let scr = nsArrayObjectAt(screens, idx);
         let desc = msgSend0(scr, objcSel("deviceDescription"));
         match nsNumberIntOpt(nsDictGet(desc, "NSScreenNumber")) {
-            Some(v) if (v == screenId) -> cellSet(found, scr),
+            Some(v) if (v == screenId) -> cellSet(found, Some(scr)),
             _ -> (),
         };
         cellSet(i, idx + 1)
     };
-    if (!ptrIsNull(cellGet(found))) cellGet(found)
-    else msgSend0(objcClass("NSScreen"), objcSel("mainScreen"))
+    match cellGet(found) {
+        Some(scr) -> Some(scr),
+        None -> msgSend0Opt(objcClass("NSScreen"), objcSel("mainScreen")),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -332,21 +326,17 @@ pub def nsAppShared(): Ptr = msgSend0(objcClass("NSApplication"), objcSel("share
 pub def nsEventMouseLocation(): CGPoint =
     msgSendPoint0(objcClass("NSEvent"), objcSel("mouseLocation"))
 
-pub def nsAppearanceIsDark(viewOrApp: Ptr): Bool = {
-    if (ptrIsNull(viewOrApp)) false
-    else {
-        let eff = msgSend0(viewOrApp, objcSel("effectiveAppearance"));
-        if (ptrIsNull(eff)) false
-        else {
-            let namePtr = msgSend0(eff, objcSel("name"));
-            let name = fromNSStringPtr(namePtr);
+pub def nsAppearanceIsDark(viewOrApp: Ptr): Bool =
+    match msgSend0Opt(viewOrApp, objcSel("effectiveAppearance")) {
+        None -> false,
+        Some(eff) -> {
+            let name = fromNSStringPtr(msgSend0Opt(eff, objcSel("name")));
             name == "NSAppearanceNameDarkAqua"
                 || name == "NSAppearanceNameVibrantDark"
                 || name == "NSAppearanceNameAccessibilityHighContrastDarkAqua"
                 || name == "NSAppearanceNameAccessibilityHighContrastVibrantDark"
-        }
+        },
     }
-}
 
 /// Render an `NSView` to a high-DPI PNG file at `path` (used by `--render-previews`).
 pub def nsViewWritePng(viewPtr: Ptr, path: String, scale: Float): Bool = {
@@ -361,34 +351,38 @@ pub def nsViewWritePng(viewPtr: Ptr, path: String, scale: Float): Bool = {
         let repCls = objcClass("NSBitmapImageRep");
         let repAlloc = msgSend0(repCls, objcSel("alloc"));
         let csName = nsString("NSCalibratedRGBColorSpace");
-        let rep = withId(csName, (csp) ->
+        let repOpt = withId(csName, (csp) ->
             c_initRep(
                 repAlloc,
                 objcSel("initWithBitmapDataPlanes:pixelsWide:pixelsHigh:bitsPerSample:samplesPerPixel:hasAlpha:isPlanar:colorSpaceName:bytesPerRow:bitsPerPixel:"),
-                ptrNull(), intToI64(pw), intToI64(ph), intToI64(8), intToI64(4),
+                None, intToI64(pw), intToI64(ph), intToI64(8), intToI64(4),
                 true, false, csp, intToI64(0), intToI64(0)
             )
         );
-        if (ptrIsNull(rep)) false
-        else {
-            let repId = idAdopt(rep);
-            // Set logical point size so cacheDisplayInRect renders at `scale`x Retina!
-            withId(repId, (rp) -> {
-                c_setSz(rp, objcSel("setSize:"), cgSize(bw, bh));
-                c_cache(viewPtr, objcSel("cacheDisplayInRect:toBitmapImageRep:"), bounds, rp)
-            });
-            // representationUsingType:NSBitmapImageFileTypePNG(4) properties:@{}
-            let emptyDict = msgSend0(objcClass("NSDictionary"), objcSel("dictionary"));
-            let pngData = withId(repId, (rp) -> {
-                c_repUsing(rp, objcSel("representationUsingType:properties:"), intToI64(4), emptyDict)
-            });
-            if (ptrIsNull(pngData)) false
-            else {
-                let nsPath = nsString(path);
-                withId(nsPath, (pp) -> {
-                    c_writeToFile(pngData, objcSel("writeToFile:atomically:"), pp, true)
-                })
-            }
+        match repOpt {
+            None -> false,
+            Some(rep) -> {
+                let repId = idAdopt(rep);
+                // Set logical point size so cacheDisplayInRect renders at `scale`x Retina!
+                withId(repId, (rp) -> {
+                    c_setSz(rp, objcSel("setSize:"), cgSize(bw, bh));
+                    c_cache(viewPtr, objcSel("cacheDisplayInRect:toBitmapImageRep:"), bounds, rp)
+                });
+                // representationUsingType:NSBitmapImageFileTypePNG(4) properties:@{}
+                let emptyDict = msgSend0(objcClass("NSDictionary"), objcSel("dictionary"));
+                let pngDataOpt = withId(repId, (rp) -> {
+                    c_repUsing(rp, objcSel("representationUsingType:properties:"), intToI64(4), emptyDict)
+                });
+                match pngDataOpt {
+                    None -> false,
+                    Some(pngData) -> {
+                        let nsPath = nsString(path);
+                        withId(nsPath, (pp) -> {
+                            c_writeToFile(pngData, objcSel("writeToFile:atomically:"), pp, true)
+                        })
+                    },
+                }
+            },
         }
     }
 }
@@ -397,36 +391,45 @@ pub def nsViewWritePng(viewPtr: Ptr, path: String, scale: Float): Bool = {
 pub def nsImageWritePng(img: Id NSObject, path: String, pixelW: Int, pixelH: Int): Bool = {
     let repAlloc = msgSend0(objcClass("NSBitmapImageRep"), objcSel("alloc"));
     let csName = nsString("NSCalibratedRGBColorSpace");
-    let rep = withId(csName, (csp) ->
+    let repOpt = withId(csName, (csp) ->
         c_initRep2(
             repAlloc,
             objcSel("initWithBitmapDataPlanes:pixelsWide:pixelsHigh:bitsPerSample:samplesPerPixel:hasAlpha:isPlanar:colorSpaceName:bytesPerRow:bitsPerPixel:"),
-            ptrNull(), intToI64(pixelW), intToI64(pixelH), intToI64(8), intToI64(4),
+            None, intToI64(pixelW), intToI64(pixelH), intToI64(8), intToI64(4),
             true, false, csp, intToI64(0), intToI64(0)
         )
     );
-    if (ptrIsNull(rep)) false
-    else {
-        let repId = idAdopt(rep);
-        let ctxCls = objcClass("NSGraphicsContext");
-        msgSendVoid0(ctxCls, objcSel("saveGraphicsState"));
-        let ctx = withId(repId, (rp) -> {
-            c_ctxFromRep(ctxCls, objcSel("graphicsContextWithBitmapImageRep:"), rp)
-        });
-        msgSendVoid1Ptr(ctxCls, objcSel("setCurrentContext:"), ctx);
-        nsImageDrawInRect(img, cgRect(0.0, 0.0, intToFloat(pixelW), intToFloat(pixelH)), kNSCompositingOperationSourceOver(), 1.0);
-        msgSendVoid0(ctxCls, objcSel("restoreGraphicsState"));
-        let emptyDict = msgSend0(objcClass("NSDictionary"), objcSel("dictionary"));
-        let pngData = withId(repId, (rp) -> {
-            c_repUsing2(rp, objcSel("representationUsingType:properties:"), intToI64(4), emptyDict)
-        });
-        if (ptrIsNull(pngData)) false
-        else {
-            let nsPath = nsString(path);
-            withId(nsPath, (pp) -> {
-                c_writeToFile2(pngData, objcSel("writeToFile:atomically:"), pp, true)
-            })
-        }
+    match repOpt {
+        None -> false,
+        Some(rep) -> {
+            let repId = idAdopt(rep);
+            let ctxCls = objcClass("NSGraphicsContext");
+            msgSendVoid0(ctxCls, objcSel("saveGraphicsState"));
+            let ctxOpt = withId(repId, (rp) -> {
+                c_ctxFromRep(ctxCls, objcSel("graphicsContextWithBitmapImageRep:"), rp)
+            });
+            match ctxOpt {
+                Some(ctx) -> {
+                    msgSendVoid1Ptr(ctxCls, objcSel("setCurrentContext:"), ctx);
+                    nsImageDrawInRect(img, cgRect(0.0, 0.0, intToFloat(pixelW), intToFloat(pixelH)), kNSCompositingOperationSourceOver(), 1.0)
+                },
+                None -> (),
+            };
+            msgSendVoid0(ctxCls, objcSel("restoreGraphicsState"));
+            let emptyDict = msgSend0(objcClass("NSDictionary"), objcSel("dictionary"));
+            let pngDataOpt = withId(repId, (rp) -> {
+                c_repUsing2(rp, objcSel("representationUsingType:properties:"), intToI64(4), emptyDict)
+            });
+            match pngDataOpt {
+                None -> false,
+                Some(pngData) -> {
+                    let nsPath = nsString(path);
+                    withId(nsPath, (pp) -> {
+                        c_writeToFile2(pngData, objcSel("writeToFile:atomically:"), pp, true)
+                    })
+                },
+            }
+        },
     }
 }
 
@@ -438,31 +441,33 @@ def gActionAssocKey: Ptr = ptrAllocBytes(8)
 
 def actionTargetInvoke(self: Ptr, _cmd: Ptr, sender: Ptr): Void = {
     let _ = _cmd;
-    let h = objcGetAssocHandle(self, gActionAssocKey);
-    if (h != intToI64(0)) {
-        let cb: Ptr -> Void = gcHandleGet(h);
-        cb(sender)
-    } else ()
-}
-
-def ensureActionTargetClass(): Ptr = {
-    let existing = objcClass("TalusActionTarget");
-    if (!ptrIsNull(existing)) existing
-    else {
-        let cls = objcAllocateClass("NSObject", "TalusActionTarget");
-        if (!ptrIsNull(cls)) {
-            let _ = objcAddMethod(cls, "invoke:", cFnPtr(actionTargetInvoke), "v@:@");
-            objcRegisterClass(cls)
-        } else ();
-        objcClass("TalusActionTarget")
+    let cbOpt: Option (Ptr -> Void) = objcGetAssocPinned(self, gActionAssocKey);
+    match cbOpt {
+        Some(cb) -> cb(sender),
+        None -> (),
     }
 }
+
+def ensureActionTargetClass(): Ptr =
+    match objcClassOpt("TalusActionTarget") {
+        Some(existing) -> existing,
+        None -> {
+            match objcAllocateClass("NSObject", "TalusActionTarget") {
+                Some(cls) -> {
+                    let _ = objcAddMethod(cls, "invoke:", fnPtrRaw(fnPtrTyped(actionTargetInvoke)), "v@:@");
+                    objcRegisterClass(cls)
+                },
+                None -> (),
+            };
+            objcClass("TalusActionTarget")
+        },
+    }
 
 /// Create a GC-managed Objective-C target object whose `invoke:` selector runs `cb(sender)`.
 pub def makeActionTarget(cb: Ptr -> Void): Id NSObject = {
     let cls = ensureActionTargetClass();
     let raw = msgSend0(msgSend0(cls, objcSel("alloc")), objcSel("init"));
-    objcSetAssocHandle(raw, gActionAssocKey, gcHandleNew(cb));
+    let _ = objcAttachPinned(raw, gActionAssocKey, cb);
     idAdopt(raw)
 }
 
@@ -476,31 +481,35 @@ def gTextDelegateAssocKey: Ptr = ptrAllocBytes(8)
 
 def textDelegateDidChange(self: Ptr, _cmd: Ptr, notif: Ptr): Void = {
     let _ = _cmd;
-    let h = objcGetAssocHandle(self, gTextDelegateAssocKey);
-    if (h != intToI64(0)) {
-        let cb: Ptr -> Void = gcHandleGet(h);
-        let obj = msgSend0(notif, objcSel("object"));
-        cb(obj)
-    } else ()
-}
-
-def ensureTextDelegateClass(): Ptr = {
-    let existing = objcClass("TalusTextFieldDelegate");
-    if (!ptrIsNull(existing)) existing
-    else {
-        let cls = objcAllocateClass("NSObject", "TalusTextFieldDelegate");
-        if (!ptrIsNull(cls)) {
-            let _ = objcAddMethod(cls, "controlTextDidChange:", cFnPtr(textDelegateDidChange), "v@:@");
-            objcRegisterClass(cls)
-        } else ();
-        objcClass("TalusTextFieldDelegate")
+    let cbOpt: Option (Ptr -> Void) = objcGetAssocPinned(self, gTextDelegateAssocKey);
+    match cbOpt {
+        Some(cb) -> {
+            let obj = msgSend0(notif, objcSel("object"));
+            cb(obj)
+        },
+        None -> (),
     }
 }
+
+def ensureTextDelegateClass(): Ptr =
+    match objcClassOpt("TalusTextFieldDelegate") {
+        Some(existing) -> existing,
+        None -> {
+            match objcAllocateClass("NSObject", "TalusTextFieldDelegate") {
+                Some(cls) -> {
+                    let _ = objcAddMethod(cls, "controlTextDidChange:", fnPtrRaw(fnPtrTyped(textDelegateDidChange)), "v@:@");
+                    objcRegisterClass(cls)
+                },
+                None -> (),
+            };
+            objcClass("TalusTextFieldDelegate")
+        },
+    }
 
 pub def makeTextChangeDelegate(cb: Ptr -> Void): Id NSObject = {
     let cls = ensureTextDelegateClass();
     let raw = msgSend0(msgSend0(cls, objcSel("alloc")), objcSel("init"));
-    objcSetAssocHandle(raw, gTextDelegateAssocKey, gcHandleNew(cb));
+    let _ = objcAttachPinned(raw, gTextDelegateAssocKey, cb);
     idAdopt(raw)
 }
 
@@ -513,30 +522,32 @@ def gWinDelegateAssocKey: Ptr = ptrAllocBytes(8)
 def winDelegateWillClose(self: Ptr, _cmd: Ptr, notif: Ptr): Void = {
     let _ = _cmd;
     let _ = notif;
-    let h = objcGetAssocHandle(self, gWinDelegateAssocKey);
-    if (h != intToI64(0)) {
-        let cb: () -> Void = gcHandleGet(h);
-        cb()
-    } else ()
-}
-
-def ensureWindowDelegateClass(): Ptr = {
-    let existing = objcClass("TalusWindowDelegate");
-    if (!ptrIsNull(existing)) existing
-    else {
-        let cls = objcAllocateClass("NSObject", "TalusWindowDelegate");
-        if (!ptrIsNull(cls)) {
-            let _ = objcAddMethod(cls, "windowWillClose:", cFnPtr(winDelegateWillClose), "v@:@");
-            objcRegisterClass(cls)
-        } else ();
-        objcClass("TalusWindowDelegate")
+    let cbOpt: Option (() -> Void) = objcGetAssocPinned(self, gWinDelegateAssocKey);
+    match cbOpt {
+        Some(cb) -> cb(),
+        None -> (),
     }
 }
+
+def ensureWindowDelegateClass(): Ptr =
+    match objcClassOpt("TalusWindowDelegate") {
+        Some(existing) -> existing,
+        None -> {
+            match objcAllocateClass("NSObject", "TalusWindowDelegate") {
+                Some(cls) -> {
+                    let _ = objcAddMethod(cls, "windowWillClose:", fnPtrRaw(fnPtrTyped(winDelegateWillClose)), "v@:@");
+                    objcRegisterClass(cls)
+                },
+                None -> (),
+            };
+            objcClass("TalusWindowDelegate")
+        },
+    }
 
 pub def makeWindowCloseDelegate(cb: () -> Void): Id NSObject = {
     let cls = ensureWindowDelegateClass();
     let raw = msgSend0(msgSend0(cls, objcSel("alloc")), objcSel("init"));
-    objcSetAssocHandle(raw, gWinDelegateAssocKey, gcHandleNew(cb));
+    let _ = objcAttachPinned(raw, gWinDelegateAssocKey, cb);
     idAdopt(raw)
 }
 
@@ -554,28 +565,34 @@ def flippedViewIsFlipped(_self: Ptr, _cmd: Ptr): Bool = {
 
 def customDrawViewDrawRect(self: Ptr, _cmd: Ptr, dirtyRect: CGRect): Void = {
     let _ = _cmd;
-    let h = objcGetAssocHandle(self, gCustomDrawAssocKey);
-    if (h != intToI64(0)) {
-        let cb: (Ptr, CGRect) -> Void = gcHandleGet(h);
-        cb(self, dirtyRect)
-    } else ()
+    let cbOpt: Option ((Ptr, CGRect) -> Void) = objcGetAssocPinned(self, gCustomDrawAssocKey);
+    match cbOpt {
+        Some(cb) -> cb(self, dirtyRect),
+        None -> (),
+    }
 }
 
 def ensureTalusViewClasses(): Void = {
-    if (ptrIsNull(objcClass("TalusFlippedView"))) {
-        let fCls = objcAllocateClass("NSView", "TalusFlippedView");
-        if (!ptrIsNull(fCls)) {
-            let _ = objcAddMethod(fCls, "isFlipped", cFnPtr(flippedViewIsFlipped), "B@:");
-            objcRegisterClass(fCls)
-        } else ()
-    } else ();
-    if (ptrIsNull(objcClass("TalusCustomDrawView"))) {
-        let dCls = objcAllocateClass("NSView", "TalusCustomDrawView");
-        if (!ptrIsNull(dCls)) {
-            let _ = objcAddMethod(dCls, "drawRect:", cFnPtr(customDrawViewDrawRect), "v@:{CGRect={CGPoint=dd}{CGSize=dd}}");
-            objcRegisterClass(dCls)
-        } else ()
-    } else ()
+    match objcClassOpt("TalusFlippedView") {
+        Some(_) -> (),
+        None -> match objcAllocateClass("NSView", "TalusFlippedView") {
+            Some(fCls) -> {
+                let _ = objcAddMethod(fCls, "isFlipped", fnPtrRaw(fnPtrTyped(flippedViewIsFlipped)), "B@:");
+                objcRegisterClass(fCls)
+            },
+            None -> (),
+        },
+    };
+    match objcClassOpt("TalusCustomDrawView") {
+        Some(_) -> (),
+        None -> match objcAllocateClass("NSView", "TalusCustomDrawView") {
+            Some(dCls) -> {
+                let _ = objcAddMethod(dCls, "drawRect:", fnPtrRaw(fnPtrTyped(customDrawViewDrawRect)), "v@:{CGRect={CGPoint=dd}{CGSize=dd}}");
+                objcRegisterClass(dCls)
+            },
+            None -> (),
+        },
+    }
 }
 
 pub def makeFlippedView(frame: CGRect): Id NSObject = {
@@ -589,7 +606,7 @@ pub def makeCustomDrawView(frame: CGRect, drawFn: (Ptr, CGRect) -> Void): Id NSO
     ensureTalusViewClasses();
     let cls = objcClass("TalusCustomDrawView");
     let raw = msgSend1Rect(msgSend0(cls, objcSel("alloc")), objcSel("initWithFrame:"), frame);
-    objcSetAssocHandle(raw, gCustomDrawAssocKey, gcHandleNew(drawFn));
+    let _ = objcAttachPinned(raw, gCustomDrawAssocKey, drawFn);
     idAdopt(raw)
 }
 
@@ -602,43 +619,43 @@ def gHoverAssocKey: Ptr = ptrAllocBytes(8)
 def hoverMouseMoved(self: Ptr, _cmd: Ptr, _ev: Ptr): Void = {
     let _ = _cmd;
     let _ = _ev;
-    let h = objcGetAssocHandle(self, gHoverAssocKey);
-    if (h != intToI64(0)) {
-        let pair: (() -> Void, () -> Void) = gcHandleGet(h);
-        let (onMove, _) = pair;
-        onMove()
-    } else ()
+    let pairOpt: Option (() -> Void, () -> Void) = objcGetAssocPinned(self, gHoverAssocKey);
+    match pairOpt {
+        Some((onMove, _)) -> onMove(),
+        None -> (),
+    }
 }
 
 def hoverMouseExited(self: Ptr, _cmd: Ptr, _ev: Ptr): Void = {
     let _ = _cmd;
     let _ = _ev;
-    let h = objcGetAssocHandle(self, gHoverAssocKey);
-    if (h != intToI64(0)) {
-        let pair: (() -> Void, () -> Void) = gcHandleGet(h);
-        let (_, onExit) = pair;
-        onExit()
-    } else ()
-}
-
-def ensureHoverTrackerClass(): Ptr = {
-    let existing = objcClass("TalusHoverTracker");
-    if (!ptrIsNull(existing)) existing
-    else {
-        let cls = objcAllocateClass("NSObject", "TalusHoverTracker");
-        if (!ptrIsNull(cls)) {
-            let _ = objcAddMethod(cls, "mouseMoved:", cFnPtr(hoverMouseMoved), "v@:@");
-            let _ = objcAddMethod(cls, "mouseExited:", cFnPtr(hoverMouseExited), "v@:@");
-            objcRegisterClass(cls)
-        } else ();
-        objcClass("TalusHoverTracker")
+    let pairOpt: Option (() -> Void, () -> Void) = objcGetAssocPinned(self, gHoverAssocKey);
+    match pairOpt {
+        Some((_, onExit)) -> onExit(),
+        None -> (),
     }
 }
+
+def ensureHoverTrackerClass(): Ptr =
+    match objcClassOpt("TalusHoverTracker") {
+        Some(existing) -> existing,
+        None -> {
+            match objcAllocateClass("NSObject", "TalusHoverTracker") {
+                Some(cls) -> {
+                    let _ = objcAddMethod(cls, "mouseMoved:", fnPtrRaw(fnPtrTyped(hoverMouseMoved)), "v@:@");
+                    let _ = objcAddMethod(cls, "mouseExited:", fnPtrRaw(fnPtrTyped(hoverMouseExited)), "v@:@");
+                    objcRegisterClass(cls)
+                },
+                None -> (),
+            };
+            objcClass("TalusHoverTracker")
+        },
+    }
 
 pub def makeHoverTracker(onMove: () -> Void, onExit: () -> Void): Id NSObject = {
     let cls = ensureHoverTrackerClass();
     let raw = msgSend0(msgSend0(cls, objcSel("alloc")), objcSel("init"));
-    objcSetAssocHandle(raw, gHoverAssocKey, gcHandleNew((onMove, onExit)));
+    let _ = objcAttachPinned(raw, gHoverAssocKey, (onMove, onExit));
     idAdopt(raw)
 }
 
@@ -651,30 +668,32 @@ def gMenuDelegateAssocKey: Ptr = ptrAllocBytes(8)
 def menuDelegateWillOpen(self: Ptr, _cmd: Ptr, _menu: Ptr): Void = {
     let _ = _cmd;
     let _ = _menu;
-    let h = objcGetAssocHandle(self, gMenuDelegateAssocKey);
-    if (h != intToI64(0)) {
-        let cb: () -> Void = gcHandleGet(h);
-        cb()
-    } else ()
-}
-
-def ensureMenuDelegateClass(): Ptr = {
-    let existing = objcClass("TalusMenuDelegate");
-    if (!ptrIsNull(existing)) existing
-    else {
-        let cls = objcAllocateClass("NSObject", "TalusMenuDelegate");
-        if (!ptrIsNull(cls)) {
-            let _ = objcAddMethod(cls, "menuWillOpen:", cFnPtr(menuDelegateWillOpen), "v@:@");
-            objcRegisterClass(cls)
-        } else ();
-        objcClass("TalusMenuDelegate")
+    let cbOpt: Option (() -> Void) = objcGetAssocPinned(self, gMenuDelegateAssocKey);
+    match cbOpt {
+        Some(cb) -> cb(),
+        None -> (),
     }
 }
+
+def ensureMenuDelegateClass(): Ptr =
+    match objcClassOpt("TalusMenuDelegate") {
+        Some(existing) -> existing,
+        None -> {
+            match objcAllocateClass("NSObject", "TalusMenuDelegate") {
+                Some(cls) -> {
+                    let _ = objcAddMethod(cls, "menuWillOpen:", fnPtrRaw(fnPtrTyped(menuDelegateWillOpen)), "v@:@");
+                    objcRegisterClass(cls)
+                },
+                None -> (),
+            };
+            objcClass("TalusMenuDelegate")
+        },
+    }
 
 pub def makeMenuWillOpenDelegate(cb: () -> Void): Id NSObject = {
     let cls = ensureMenuDelegateClass();
     let raw = msgSend0(msgSend0(cls, objcSel("alloc")), objcSel("init"));
-    objcSetAssocHandle(raw, gMenuDelegateAssocKey, gcHandleNew(cb));
+    let _ = objcAttachPinned(raw, gMenuDelegateAssocKey, cb);
     idAdopt(raw)
 }
 
@@ -690,24 +709,26 @@ pub def nsViewSetWantsLayer(view: Ptr, wants: Bool): Void =
 
 pub def nsViewSetLayerStyle(view: Ptr, bgOpt: Option Ptr, borderOpt: Option Ptr, borderWidth: Float, cornerRadius: Float): Void = {
     nsViewSetWantsLayer(view, true);
-    let layer = msgSend0(view, objcSel("layer"));
-    if (!ptrIsNull(layer)) {
-        match bgOpt {
-            Some(c) -> msgSendVoid1Ptr(layer, objcSel("setBackgroundColor:"), nsColorCGColor(c)),
-            None -> (),
-        };
-        match borderOpt {
-            Some(c) -> {
-                msgSendVoid1Ptr(layer, objcSel("setBorderColor:"), nsColorCGColor(c));
-                msgSendVoid1Float(layer, objcSel("setBorderWidth:"), borderWidth)
-            },
-            None -> (),
-        };
-        if (cornerRadius > 0.0) {
-            msgSendVoid1Float(layer, objcSel("setCornerRadius:"), cornerRadius);
-            msgSendVoid1Bool(layer, objcSel("setMasksToBounds:"), true)
-        } else ()
-    } else ()
+    match msgSend0Opt(view, objcSel("layer")) {
+        Some(layer) -> {
+            match bgOpt {
+                Some(c) -> msgSendVoid1Ptr(layer, objcSel("setBackgroundColor:"), nsColorCGColor(c)),
+                None -> (),
+            };
+            match borderOpt {
+                Some(c) -> {
+                    msgSendVoid1Ptr(layer, objcSel("setBorderColor:"), nsColorCGColor(c));
+                    msgSendVoid1Float(layer, objcSel("setBorderWidth:"), borderWidth)
+                },
+                None -> (),
+            };
+            if (cornerRadius > 0.0) {
+                msgSendVoid1Float(layer, objcSel("setCornerRadius:"), cornerRadius);
+                msgSendVoid1Bool(layer, objcSel("setMasksToBounds:"), true)
+            } else ()
+        },
+        None -> (),
+    }
 }
 
 pub def makeLabel(text: String, frame: CGRect, font: Ptr, color: Ptr): Id NSObject = {
@@ -741,7 +762,7 @@ pub def makeTextField(value: String, placeholder: String, frame: CGRect, font: P
 }
 
 pub def textFieldStringValue(tf: Ptr): String =
-    fromNSStringPtr(msgSend0(tf, objcSel("stringValue")))
+    fromNSStringPtr(msgSend0Opt(tf, objcSel("stringValue")))
 
 pub def textFieldSetStringValue(tf: Ptr, value: String): Void = {
     let ns = nsString(value);
@@ -864,7 +885,7 @@ pub def makeMenuItem(title: String, keyEquiv: String, targetOpt: Option (Id NSOb
     let tNs = nsString(title);
     let kNs = nsString(keyEquiv);
     let alloc = msgSend0(objcClass("NSMenuItem"), objcSel("alloc"));
-    let act = match targetOpt { Some(_) -> actionTargetSel(), None -> ptrNull() };
+    let act = match targetOpt { Some(_) -> Some(actionTargetSel()), None -> None };
     let raw = withId(tNs, (tp) -> withId(kNs, (kp) -> {
         c_mi(alloc, objcSel("initWithTitle:action:keyEquivalent:"), tp, act, kp)
     }));

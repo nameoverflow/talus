@@ -1,4 +1,4 @@
-/// Talus — macOS Tiling Window Manager (100% pure Geisha + AppKit + per-PID Actors).
+/// Talus — macOS Tiling Window Manager (100% pure Sidra + AppKit + per-PID Actors).
 
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
@@ -12,10 +12,11 @@ use sys.fs.{fileExists, mkdirAll, writeFileAtomic, fileMtimeMs}
 use sys.io.{eprintLn}
 use sys.proc.{exit, command, cmdEnv, cmdEnvMode, OverrideEnv, spawn as procSpawn}
 use sys.time.{nowMs}
+use sys.ffi.{fnPtrRaw, fnPtrTyped}
 use objc.{
     Id, NSObject,
     objcClass, objcSel, idAdopt, idRetain, withId, withAutoreleasePool,
-    nsString, fromNSStringPtr, objcBlock1Ptr, objcBlockCustom, objcBlockHandle,
+    nsString, fromNSStringPtr, objcBlock1Ptr, objcBlockCustom,
     msgSend0, msgSend1Ptr, msgSend2Ptr, msgSend1Int, msgSend1I64, msgSend1Float, msgSend1Bool,
     msgSendVoid0, msgSendVoid1Ptr, msgSendVoid1Int, msgSendVoid1I64, msgSendVoid1Bool,
     msgSendInt0, msgSendI64_0, msgSendBool0
@@ -71,7 +72,8 @@ use macos.ffi.{
     axIsProcessTrusted, axIsProcessTrustedWithPrompt, axCreateApplication,
     cfAdoptOpt, cfRunLoopCommonModes, dispatchMainQueue, dispatchSourceTypeSignal,
     readPtrAt, resolveGlobalPtr,
-    msgSendRect0, msgSendVoid1Point, msgSend1Rect1I641Ptr1Ptr,
+    msgSend0Opt, msgSendVoid1OptPtr,
+    msgSendRect0, msgSendVoid1Point, msgSend1Rect1I641Ptr1OptPtr,
     msgSend1Float1Ptr1Ptr1Ptr1Bool, msgSend1Ptr1Ptr1Ptr1Ptr,
     nsDictGet
 }
@@ -116,26 +118,26 @@ use settings_ui.{
 use icon_gen.{renderAppIconPng}
 
 // ---------------------------------------------------------------------------
-// Extra ObjC/CG bindings needed only by main.gsa
+// Extra ObjC/CG bindings needed only by main.sdr
 // ---------------------------------------------------------------------------
 
-extern "CGSessionCopyCurrentDictionary" def c_CGSessionCopyCurrentDictionary(): Ptr
+extern "CGSessionCopyCurrentDictionary" def c_CGSessionCopyCurrentDictionary(): Option Ptr
 extern "objc_msgSend" def c_nsStatusBarItem(bar: Ptr, sel: Ptr, length: Float): Ptr
 extern "objc_msgSend" def c_nsButtonSendActionOn(btn: Ptr, sel: Ptr, mask: Int64): Int64
-extern "objc_msgSend" def c_nsMenuPopUp(menu: Ptr, sel: Ptr, item: Ptr, pt: CGPoint, view: Ptr): Bool
+extern "objc_msgSend" def c_nsMenuPopUp(menu: Ptr, sel: Ptr, item: Option Ptr, pt: CGPoint, view: Ptr): Bool
 extern "objc_msgSend" def c_nsSetImageScoped(btn: Ptr, sel: Ptr, img: ScopedPtr): Void
 extern "objc_msgSend" def c_nsSetStrScoped(obj: Ptr, sel: Ptr, s: ScopedPtr): Void
 extern "objc_msgSend" def c_nsSetTargetScoped(obj: Ptr, sel: Ptr, tg: ScopedPtr): Void
 extern "objc_msgSend" def c_nsAddTrackScoped(btn: Ptr, sel: Ptr, ta: ScopedPtr): Void
-extern "objc_msgSend" def c_nsNotifAddObs(nc: Ptr, sel: Ptr, name: ScopedPtr, obj: Ptr, queue: Ptr, blk: ScopedPtr): Ptr
-extern "objc_msgSend" def c_nsDistPost(nc: Ptr, sel: Ptr, name: ScopedPtr, obj: Ptr, info: Ptr, imm: Bool): Void
+extern "objc_msgSend" def c_nsNotifAddObs(nc: Ptr, sel: Ptr, name: ScopedPtr, obj: Option Ptr, queue: Ptr, blk: ScopedPtr): Ptr
+extern "objc_msgSend" def c_nsDistPost(nc: Ptr, sel: Ptr, name: ScopedPtr, obj: Option Ptr, info: Option Ptr, imm: Bool): Void
 extern "objc_msgSend" def c_nsEventAddGlobal(cls: Ptr, sel: Ptr, mask: Int64, blk: ScopedPtr): Ptr
 extern "objc_msgSend" def c_nsEventAddLocal(cls: Ptr, sel: Ptr, mask: Int64, blk: ScopedPtr): Ptr
-extern "objc_msgSend" def c_nsUrlWithStr(cls: Ptr, sel: Ptr, s: ScopedPtr): Ptr
-extern "objc_msgSend" def c_nsFileUrlWithPath(cls: Ptr, sel: Ptr, s: ScopedPtr): Ptr
+extern "objc_msgSend" def c_nsUrlWithStr(cls: Ptr, sel: Ptr, s: ScopedPtr): Option Ptr
+extern "objc_msgSend" def c_nsFileUrlWithPath(cls: Ptr, sel: Ptr, s: ScopedPtr): Option Ptr
 extern "objc_msgSend" def c_nsOpenUrl(ws: Ptr, sel: Ptr, url: Ptr): Bool
-extern "objc_msgSend" def c_nsUrlForAppToOpen(ws: Ptr, sel: Ptr, url: Ptr): Ptr
-extern "objc_msgSend" def c_nsTimerSched(cls: Ptr, sel: Ptr, iv: Float, tg: ScopedPtr, act: Ptr, info: Ptr, rep: Bool): Ptr
+extern "objc_msgSend" def c_nsUrlForAppToOpen(ws: Ptr, sel: Ptr, url: Ptr): Option Ptr
+extern "objc_msgSend" def c_nsTimerSched(cls: Ptr, sel: Ptr, iv: Float, tg: ScopedPtr, act: Ptr, info: Option Ptr, rep: Bool): Ptr
 extern "objc_msgSend" def c_objcSelfMain(p: ScopedPtr, sel: Ptr): Ptr
 
 def nowSec(): Float = intToFloat(i64ToInt(nowMs() / intToI64(1000))) + intToFloat(i64ToInt(nowMs() % intToI64(1000))) / 1000.0
@@ -165,18 +167,21 @@ def isSessionScreenLocked(): Bool =
                 None -> false,
                 Some(dfp) -> withForeignPtr(dfp, (dp) -> {
                     let rawDict = c_objcSelfMain(dp, objcSel("self"));
-                    let v = nsDictGet(rawDict, "CGSSessionScreenIsLocked");
-                    if (ptrIsNull(v)) false else msgSendBool0(v, objcSel("boolValue"))
+                    match nsDictGet(rawDict, "CGSSessionScreenIsLocked") {
+                        Some(v) -> msgSendBool0(v, objcSel("boolValue")),
+                        None -> false,
+                    }
                 }),
             };
             if (lockedByDict) true
             else {
                 let ws = msgSend0(objcClass("NSWorkspace"), objcSel("sharedWorkspace"));
-                let front = msgSend0(ws, objcSel("frontmostApplication"));
-                if (ptrIsNull(front)) false
-                else {
-                    let b = fromNSStringPtr(msgSend0(front, objcSel("bundleIdentifier")));
-                    b == "com.apple.loginwindow"
+                match msgSend0Opt(ws, objcSel("frontmostApplication")) {
+                    None -> false,
+                    Some(front) -> {
+                        let b = fromNSStringPtr(msgSend0Opt(front, objcSel("bundleIdentifier")));
+                        b == "com.apple.loginwindow"
+                    },
                 }
             }
         },
@@ -184,7 +189,7 @@ def isSessionScreenLocked(): Bool =
 
 def isBundleApp(): Bool = {
     let b = msgSend0(objcClass("NSBundle"), objcSel("mainBundle"));
-    let p = fromNSStringPtr(msgSend0(b, objcSel("bundlePath")));
+    let p = fromNSStringPtr(msgSend0Opt(b, objcSel("bundlePath")));
     strEndsWith(p, ".app")
 }
 
@@ -205,7 +210,7 @@ def reportStartupError(title: String, message: String): Void = {
 }
 
 // ---------------------------------------------------------------------------
-// Manager Shell (pure Geisha `ManagerCore` + per-PID Actor `WindowExecutor`)
+// Manager Shell (pure Sidra `ManagerCore` + per-PID Actor `WindowExecutor`)
 // ---------------------------------------------------------------------------
 
 data DiscoveryBatchMsg {
@@ -359,9 +364,10 @@ def managerCurrentFrontmostKey(m: Manager, includePending: Bool, cache: Bool): O
             Some(p) -> Some(p),
             None -> {
                 let ws = msgSend0(objcClass("NSWorkspace"), objcSel("sharedWorkspace"));
-                let app = msgSend0(ws, objcSel("frontmostApplication"));
-                if (ptrIsNull(app)) None
-                else Some(msgSendInt0(app, objcSel("processIdentifier")))
+                match msgSend0Opt(ws, objcSel("frontmostApplication")) {
+                    None -> None,
+                    Some(app) -> Some(msgSendInt0(app, objcSel("processIdentifier"))),
+                }
             },
         };
         match pidOpt {
@@ -767,7 +773,7 @@ def discoverWindowsWithActors(
     }
 })
 
-// Re-export CG helpers from window_discovery (we'll make them pub in window_discovery.gsa)
+// Re-export CG helpers from window_discovery (we'll make them pub in window_discovery.sdr)
 def readCGVisibleForDiscovery(): (List screen_geometry.VisibleWindowCandidate, List Int) =
     macos.window_discovery.readCGVisibleCandidatesPub()
 def readCGExistingForDiscovery(): List Int =
@@ -888,8 +894,10 @@ def managerHandleAppActivated(m: Manager, appPtr: Ptr): Void = {
         cellSet(m.confirmedFocusKey, None)
     } else {
         let ws = msgSend0(objcClass("NSWorkspace"), objcSel("sharedWorkspace"));
-        let front = msgSend0(ws, objcSel("frontmostApplication"));
-        let frontPid = if (ptrIsNull(front)) -1 else msgSendInt0(front, objcSel("processIdentifier"));
+        let frontPid = match msgSend0Opt(ws, objcSel("frontmostApplication")) {
+            None -> -1,
+            Some(front) -> msgSendInt0(front, objcSel("processIdentifier")),
+        };
         if (frontPid == pid) {
             let appFocused = if (managerCanDiscover()) executorFocusedKeyForPid(m.executor, pid) else None;
             if (!managerDeferFocusEvent(m, appFocused, Some(pid))) {
@@ -962,7 +970,7 @@ def managerSetPaused(m: Manager, nextPaused: Bool): Void =
 // Global manager cell for C callbacks (AXObserver & Carbon hotkey handler — strictly main thread!)
 def gManagerRef: Cell (Option Manager) = cellNew(None)
 
-def axObserverCallback(_obs: Ptr, element: Ptr, notif: Ptr, _refcon: Ptr): Void = withAutoreleasePool(() -> {
+def axObserverCallback(_obs: Ptr, element: Ptr, notif: Option Ptr, _refcon: Option Ptr): Void = withAutoreleasePool(() -> {
     match cellGet(gManagerRef) {
         None -> (),
         Some(m) -> {
@@ -998,15 +1006,17 @@ def managerObserveApplications(m: Manager): Void = {
                         cellSet(keptObsRev, Cons((pid, obsFp), cellGet(keptObsRev)))
                     } else {
                         let rl = c_CFRunLoopGetMain();
-                        let mode = cfRunLoopCommonModes();
-                        withForeignPtr(obsFp, (op) -> {
-                            let src = c_AXObserverGetRunLoopSource(op);
-                            if (!ptrIsNull(src) && !ptrIsNull(mode)) {
-                                // Remove source via retained ForeignPtr wrapper
-                                let srcFp = macos.ffi.cfRetain(src);
-                                withForeignPtr(srcFp, (sp) -> c_CFRunLoopRemoveSource(rl, sp, mode))
-                            } else ()
-                        })
+                        let modeOpt = cfRunLoopCommonModes();
+                        withForeignPtr(obsFp, (op) ->
+                            match (c_AXObserverGetRunLoopSource(op), modeOpt) {
+                                (Some(src), Some(mode)) -> {
+                                    // Remove source via retained ForeignPtr wrapper
+                                    let srcFp = macos.ffi.cfRetain(src);
+                                    withForeignPtr(srcFp, (sp) -> c_CFRunLoopRemoveSource(rl, sp, mode))
+                                },
+                                _ -> (),
+                            }
+                        )
                     };
                     cellSet(co, ro)
                 },
@@ -1031,7 +1041,7 @@ def managerObserveApplications(m: Manager): Void = {
                     if (!already) {
                         let obsOpt: Option ForeignPtr = withAlloca(8, (outBuf) -> {
                             scopedPtrWriteI64Le(outBuf, intToI64(0), intToI64(0));
-                            let err = c_AXObserverCreate(pid, cFnPtr(axObserverCallback), outBuf);
+                            let err = c_AXObserverCreate(pid, fnPtrRaw(fnPtrTyped(axObserverCallback)), outBuf);
                             if (err == kAXErrorSuccess()) cfAdoptOpt(readPtrAt(outBuf, 0)) else None
                         });
                         match obsOpt {
@@ -1039,29 +1049,31 @@ def managerObserveApplications(m: Manager): Void = {
                                 let axApp = axCreateApplication(pid);
                                 let addErr = withForeignPtr(obsFp, (op) ->
                                     withForeignPtr(axApp, (ap) ->
-                                        withId(sCreated, (np) -> c_AXObserverAddNotification(op, ap, np, ptrNull()))
+                                        withId(sCreated, (np) -> c_AXObserverAddNotification(op, ap, np, None))
                                     )
                                 );
                                 if (addErr == kAXErrorSuccess() || addErr == kAXErrorNotificationAlreadyRegistered()) {
                                     let _ = withForeignPtr(obsFp, (op) ->
                                         withForeignPtr(axApp, (ap) ->
-                                            withId(sFocused, (np) -> c_AXObserverAddNotification(op, ap, np, ptrNull()))
+                                            withId(sFocused, (np) -> c_AXObserverAddNotification(op, ap, np, None))
                                         )
                                     );
                                     let _ = withForeignPtr(obsFp, (op) ->
                                         withForeignPtr(axApp, (ap) ->
-                                            withId(sDestroyed, (np) -> c_AXObserverAddNotification(op, ap, np, ptrNull()))
+                                            withId(sDestroyed, (np) -> c_AXObserverAddNotification(op, ap, np, None))
                                         )
                                     );
                                     let rl = c_CFRunLoopGetMain();
-                                    let mode = cfRunLoopCommonModes();
-                                    withForeignPtr(obsFp, (op) -> {
-                                        let src = c_AXObserverGetRunLoopSource(op);
-                                        if (!ptrIsNull(src) && !ptrIsNull(mode)) {
-                                            let srcFp = macos.ffi.cfRetain(src);
-                                            withForeignPtr(srcFp, (sp) -> c_CFRunLoopAddSource(rl, sp, mode))
-                                        } else ()
-                                    });
+                                    let modeOpt = cfRunLoopCommonModes();
+                                    withForeignPtr(obsFp, (op) ->
+                                        match (c_AXObserverGetRunLoopSource(op), modeOpt) {
+                                            (Some(src), Some(mode)) -> {
+                                                let srcFp = macos.ffi.cfRetain(src);
+                                                withForeignPtr(srcFp, (sp) -> c_CFRunLoopAddSource(rl, sp, mode))
+                                            },
+                                            _ -> (),
+                                        }
+                                    );
                                     cellSet(m.observers, Cons((pid, obsFp), cellGet(m.observers)))
                                 } else ()
                             },
@@ -1180,8 +1192,7 @@ def hotkeyRegisterOne(reg: HotkeyRegistry, code: Int, modBits: Int, shifted: Boo
             eprintLn("Could not register shortcut key " + intToStr(code) + ": " + intToStr(st));
             None
         } else {
-            let p = readPtrAt(outBuf, 0);
-            if (ptrIsNull(p)) None else Some(p)
+            readPtrAt(outBuf, 0)
         }
     });
     match refOpt {
@@ -1236,11 +1247,11 @@ def hotkeyRegistryApply(reg: HotkeyRegistry, modifiers: List String, workspaceMo
 
 def gStatusUpdateCallback: Cell (Option (() -> Void)) = cellNew(None)
 
-def carbonHotkeyHandler(_nextHandler: Ptr, event: Ptr, _userData: Ptr): Int = withAutoreleasePool(() -> {
+def carbonHotkeyHandler(_nextHandler: Ptr, event: Ptr, _userData: Option Ptr): Int = withAutoreleasePool(() -> {
     let hkId = withAlloca(8, (buf) -> {
         scopedPtrWriteI32Le(buf, 0, 0);
         scopedPtrWriteI32Le(buf, 4, 0);
-        let _ = c_GetEventParameter(event, kEventParamDirectObject(), typeEventHotKeyID(), ptrNull(), 8, ptrNull(), buf);
+        let _ = c_GetEventParameter(event, kEventParamDirectObject(), typeEventHotKeyID(), None, 8, None, buf);
         scopedPtrReadI32Le(buf, 4)
     });
     match cellGet(gManagerRef) {
@@ -1258,7 +1269,7 @@ def installCarbonHotkeyHandler(): Void = {
     let _ = withAlloca(16, (buf) -> {
         scopedPtrWriteI32Le(buf, 0, kEventClassKeyboard());
         scopedPtrWriteI32Le(buf, 4, kEventHotKeyPressed());
-        c_InstallEventHandler(c_GetApplicationEventTarget(), cFnPtr(carbonHotkeyHandler), 1, buf, ptrNull(), scopedPtrOffset(buf, 8))
+        c_InstallEventHandler(c_GetApplicationEventTarget(), fnPtrRaw(fnPtrTyped(carbonHotkeyHandler)), 1, buf, None, scopedPtrOffset(buf, 8))
     });
     ()
 }
@@ -1273,7 +1284,7 @@ data StatusMenu {
         config: Cell Configuration,
         commands: Cell StatusCommandsEngine,
         statusItem: Id NSObject,
-        buttonPtr: Ptr,
+        buttonPtr: Option Ptr,
         menu: Id NSObject,
         axWarningItem: Ptr,
         axSeparator: Ptr,
@@ -1317,14 +1328,16 @@ def statusMenuUpdateTooltip(sm: StatusMenu): Void = {
             "Talus: " + cellGet(sm.lastSpokenStatus)
         },
     };
-    withId(nsString(tip), (tp) -> c_nsSetStrScoped(sm.buttonPtr, objcSel("setToolTip:"), tp))
+    match sm.buttonPtr {
+        Some(bp) -> withId(nsString(tip), (tp) -> c_nsSetStrScoped(bp, objcSel("setToolTip:"), tp)),
+        None -> (),
+    }
 }
 
 def statusMenuRenderCurrentImage(sm: StatusMenu, force: Bool): Void = {
-    match cellGet(sm.cachedParts) {
-        None -> (),
-        Some(parts) -> {
-            let dark = nsAppearanceIsDark(sm.buttonPtr);
+    match (cellGet(sm.cachedParts), sm.buttonPtr) {
+        (Some(parts), Some(bp)) -> {
+            let dark = nsAppearanceIsDark(bp);
             let hov = cellGet(sm.hoveredWorkspace);
             let unchanged = !force
                 && optEqBy(cellGet(sm.cachedDark), Some(dark), (a, b) -> a == b)
@@ -1332,14 +1345,15 @@ def statusMenuRenderCurrentImage(sm: StatusMenu, force: Bool): Void = {
             if (!unchanged) {
                 let rendered = renderConfiguredStatus(parts, dark, cellGet(sm.config).statusShowIcon, hov);
                 macos.appkit.nsImageSetAccessibilityDescription(rendered.image, "Talus: " + cellGet(sm.lastSpokenStatus));
-                withId(nsString(""), (ep) -> c_nsSetStrScoped(sm.buttonPtr, objcSel("setTitle:"), ep));
-                withId(rendered.image, (ip) -> c_nsSetImageScoped(sm.buttonPtr, objcSel("setImage:"), ip));
-                msgSendVoid1I64(sm.buttonPtr, objcSel("setImagePosition:"), intToI64(1)); // NSImageOnly
+                withId(nsString(""), (ep) -> c_nsSetStrScoped(bp, objcSel("setTitle:"), ep));
+                withId(rendered.image, (ip) -> c_nsSetImageScoped(bp, objcSel("setImage:"), ip));
+                msgSendVoid1I64(bp, objcSel("setImagePosition:"), intToI64(1)); // NSImageOnly
                 cellSet(sm.workspaceHitRects, rendered.workspaceRegions);
                 cellSet(sm.cachedDark, Some(dark));
                 cellSet(sm.cachedHover, hov)
             } else ()
         },
+        _ -> (),
     }
 }
 
@@ -1375,8 +1389,10 @@ def statusMenuUpdateNow(sm: StatusMenu): Void = {
     let title = if (trusted && !locked && needsTitle) {
         let app = nsAppShared();
         if (msgSendBool0(app, objcSel("isActive"))) {
-            let kw = msgSend0(app, objcSel("keyWindow"));
-            if (ptrIsNull(kw)) "" else fromNSStringPtr(msgSend0(kw, objcSel("title")))
+            match msgSend0Opt(app, objcSel("keyWindow")) {
+                None -> "",
+                Some(kw) -> fromNSStringPtr(msgSend0Opt(kw, objcSel("title"))),
+            }
         } else {
             match fk {
                 Some(k) -> match mapI64Get(cellGet(m.titlesByKey), k) { Some(t) -> t, None -> "" },
@@ -1389,11 +1405,11 @@ def statusMenuUpdateNow(sm: StatusMenu): Void = {
     let spaceList: Option (List SpaceEntry) =
         if (snap.isVirtualMode) Some(snap.virtualSpaceEntries)
         else {
-            let scrPtr = match snap.focusedScreenId {
+            let scrOpt = match snap.focusedScreenId {
                 Some(sid) -> nsScreenForId(sid),
-                None -> msgSend0(objcClass("NSScreen"), objcSel("mainScreen")),
+                None -> msgSend0Opt(objcClass("NSScreen"), objcSel("mainScreen")),
             };
-            nativeSpacesForScreen(scrPtr)
+            nativeSpacesForScreen(scrOpt)
         };
 
     let values = StatusValues {
@@ -1457,7 +1473,7 @@ def statusMenuUpdateNow(sm: StatusMenu): Void = {
         if (part.isCurrent) "[" + tok + "]" else tok
     }), "");
 
-    let dark = nsAppearanceIsDark(sm.buttonPtr);
+    let dark = match sm.buttonPtr { Some(bp) -> nsAppearanceIsDark(bp), None -> false };
     let partsSame = match cellGet(sm.cachedParts) {
         Some(prev) -> listEqualsBy(prev, parts, (a, b) -> a == b),
         None -> false,
@@ -1511,7 +1527,7 @@ def statusMenuNew(m: Manager, cfg: Configuration, savePath: String): StatusMenu 
     let bar = msgSend0(objcClass("NSStatusBar"), objcSel("systemStatusBar"));
     let itemRaw = c_nsStatusBarItem(bar, objcSel("statusItemWithLength:"), -1.0); // NSVariableStatusItemLength
     let statusItem = idRetain(itemRaw);
-    let btnPtr = msgSend0(itemRaw, objcSel("button"));
+    let btnOpt = msgSend0Opt(itemRaw, objcSel("button"));
     let menuRaw = msgSend0(msgSend0(objcClass("NSMenu"), objcSel("alloc")), objcSel("init"));
     let menuId = idAdopt(menuRaw);
 
@@ -1526,13 +1542,16 @@ def statusMenuNew(m: Manager, cfg: Configuration, savePath: String): StatusMenu 
 
     // Build menu items
     let axTgt = makeActionTarget((_) -> {
-        let url = withId(nsString("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"), (sp) ->
+        let urlOpt = withId(nsString("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"), (sp) ->
             c_nsUrlWithStr(objcClass("NSURL"), objcSel("URLWithString:"), sp)
         );
-        if (!ptrIsNull(url)) {
-            let _ = c_nsOpenUrl(msgSend0(objcClass("NSWorkspace"), objcSel("sharedWorkspace")), objcSel("openURL:"), url);
-            ()
-        } else ()
+        match urlOpt {
+            Some(url) -> {
+                let _ = c_nsOpenUrl(msgSend0(objcClass("NSWorkspace"), objcSel("sharedWorkspace")), objcSel("openURL:"), url);
+                ()
+            },
+            None -> (),
+        }
     });
     let _ = keep(axTgt);
     let axItemId = makeMenuItem("⚠️ 授予辅助功能权限…", "", Some(axTgt));
@@ -1630,7 +1649,7 @@ def statusMenuNew(m: Manager, cfg: Configuration, savePath: String): StatusMenu 
         config: cellNew(cfg),
         commands: cellNew(cmds),
         statusItem: statusItem,
-        buttonPtr: btnPtr,
+        buttonPtr: btnOpt,
         menu: menuId,
         axWarningItem: axItemPtr,
         axSeparator: axSepRaw,
@@ -1714,75 +1733,78 @@ def statusMenuNew(m: Manager, cfg: Configuration, savePath: String): StatusMenu 
     msgSendVoid1Ptr(menuRaw, objcSel("setDelegate:"), keep(menuDel));
 
     // Configure status bar button, click handler, and hover tracking
-    if (!ptrIsNull(btnPtr)) {
-        let icon = makeStatusIcon();
-        withId(icon, (ip) -> c_nsSetImageScoped(btnPtr, objcSel("setImage:"), ip));
-        msgSendVoid1I64(btnPtr, objcSel("setImagePosition:"), intToI64(1));
-        withId(nsString("Talus"), (tp) -> c_nsSetStrScoped(btnPtr, objcSel("setToolTip:"), tp));
+    match btnOpt {
+        Some(btnPtr) -> {
+            let icon = makeStatusIcon();
+            withId(icon, (ip) -> c_nsSetImageScoped(btnPtr, objcSel("setImage:"), ip));
+            msgSendVoid1I64(btnPtr, objcSel("setImagePosition:"), intToI64(1));
+            withId(nsString("Talus"), (tp) -> c_nsSetStrScoped(btnPtr, objcSel("setToolTip:"), tp));
 
-        let clickTgt = makeActionTarget((_) -> {
-            let ev = msgSend0(nsAppShared(), objcSel("currentEvent"));
-            let evType = if (ptrIsNull(ev)) 0 else i64ToInt(msgSendI64_0(ev, objcSel("type")));
-            let evMods = if (ptrIsNull(ev)) intToI64(0) else msgSendI64_0(ev, objcSel("modifierFlags"));
-            // NSEventTypeRightMouseUp == 4; NSEventModifierFlagControl == 1 << 18 (0x40000)
-            let isRight = evType == 4 || ((evMods & intToI64(0x40000)) != intToI64(0));
-            let handledWs = if (!isRight && cellGet(m.isVirtualMode) && !cellGet(m.paused) && axIsProcessTrusted()) {
-                match statusWorkspaceIndexUnderPointer(sm.buttonPtr, cellGet(sm.workspaceHitRects)) {
-                    Some(wsIdx) -> {
-                        managerSwitchWorkspace(m, wsIdx);
-                        mainLoopUpdateRequest(sm.statusUpdate);
-                        true
-                    },
-                    None -> false,
-                }
-            } else false;
-            if (!handledWs) {
-                mainLoopUpdateFlush(sm.statusUpdate);
-                match cellGet(sm.hoveredWorkspace) {
-                    Some(_) -> {
-                        cellSet(sm.hoveredWorkspace, None);
-                        statusMenuUpdateTooltip(sm);
-                        statusMenuRenderCurrentImage(sm, true)
-                    },
-                    None -> (),
-                };
-                msgSendVoid1Bool(sm.buttonPtr, objcSel("highlight:"), true);
-                let bounds = msgSendRect0(sm.buttonPtr, objcSel("bounds"));
-                let _ = c_nsMenuPopUp(menuRaw, objcSel("popUpMenuPositioningItem:atLocation:inView:"), ptrNull(), cgPoint(0.0, bounds.size.h + 5.0), sm.buttonPtr);
-                msgSendVoid1Bool(sm.buttonPtr, objcSel("highlight:"), false)
-            } else ()
-        });
-        let _ = keep(clickTgt);
-        withId(clickTgt, (tp) -> c_nsSetTargetScoped(btnPtr, objcSel("setTarget:"), tp));
-        msgSendVoid1Ptr(btnPtr, objcSel("setAction:"), actionTargetSel());
-        // NSEventMaskLeftMouseUp(1<<2 = 4) | NSEventMaskRightMouseUp(1<<4 = 16) = 20
-        let _ = c_nsButtonSendActionOn(btnPtr, objcSel("sendActionOn:"), intToI64(20));
+            let clickTgt = makeActionTarget((_) -> {
+                let evOpt = msgSend0Opt(nsAppShared(), objcSel("currentEvent"));
+                let evType = match evOpt { None -> 0, Some(ev) -> i64ToInt(msgSendI64_0(ev, objcSel("type"))) };
+                let evMods = match evOpt { None -> intToI64(0), Some(ev) -> msgSendI64_0(ev, objcSel("modifierFlags")) };
+                // NSEventTypeRightMouseUp == 4; NSEventModifierFlagControl == 1 << 18 (0x40000)
+                let isRight = evType == 4 || ((evMods & intToI64(0x40000)) != intToI64(0));
+                let handledWs = if (!isRight && cellGet(m.isVirtualMode) && !cellGet(m.paused) && axIsProcessTrusted()) {
+                    match statusWorkspaceIndexUnderPointer(sm.buttonPtr, cellGet(sm.workspaceHitRects)) {
+                        Some(wsIdx) -> {
+                            managerSwitchWorkspace(m, wsIdx);
+                            mainLoopUpdateRequest(sm.statusUpdate);
+                            true
+                        },
+                        None -> false,
+                    }
+                } else false;
+                if (!handledWs) {
+                    mainLoopUpdateFlush(sm.statusUpdate);
+                    match cellGet(sm.hoveredWorkspace) {
+                        Some(_) -> {
+                            cellSet(sm.hoveredWorkspace, None);
+                            statusMenuUpdateTooltip(sm);
+                            statusMenuRenderCurrentImage(sm, true)
+                        },
+                        None -> (),
+                    };
+                    msgSendVoid1Bool(btnPtr, objcSel("highlight:"), true);
+                    let bounds = msgSendRect0(btnPtr, objcSel("bounds"));
+                    let _ = c_nsMenuPopUp(menuRaw, objcSel("popUpMenuPositioningItem:atLocation:inView:"), None, cgPoint(0.0, bounds.size.h + 5.0), btnPtr);
+                    msgSendVoid1Bool(btnPtr, objcSel("highlight:"), false)
+                } else ()
+            });
+            let _ = keep(clickTgt);
+            withId(clickTgt, (tp) -> c_nsSetTargetScoped(btnPtr, objcSel("setTarget:"), tp));
+            msgSendVoid1Ptr(btnPtr, objcSel("setAction:"), actionTargetSel());
+            // NSEventMaskLeftMouseUp(1<<2 = 4) | NSEventMaskRightMouseUp(1<<4 = 16) = 20
+            let _ = c_nsButtonSendActionOn(btnPtr, objcSel("sendActionOn:"), intToI64(20));
 
-        // Hover tracking area: mouseEnteredAndExited(1) | mouseMoved(2) | activeAlways(128) | inVisibleRect(512) = 643
-        let tracker = makeHoverTracker(
-            () -> {
-                if (cellGet(m.isVirtualMode) && !cellGet(m.paused) && axIsProcessTrusted()) {
-                    statusMenuSetHovered(sm, statusWorkspaceIndexUnderPointer(sm.buttonPtr, cellGet(sm.workspaceHitRects)))
-                } else {
-                    statusMenuSetHovered(sm, None)
-                }
-            },
-            () -> statusMenuSetHovered(sm, None)
-        );
-        let trackOwner = keep(tracker);
-        let taRaw = msgSend1Rect1I641Ptr1Ptr(
-            msgSend0(objcClass("NSTrackingArea"), objcSel("alloc")),
-            objcSel("initWithRect:options:owner:userInfo:"),
-            cgRect(0.0, 0.0, 0.0, 0.0),
-            intToI64(643),
-            trackOwner,
-            ptrNull()
-        );
-        let taId = idAdopt(taRaw);
-        withId(taId, (tap) -> c_nsAddTrackScoped(btnPtr, objcSel("addTrackingArea:"), tap));
-        let _ = keep(taId);
-        ()
-    } else ();
+            // Hover tracking area: mouseEnteredAndExited(1) | mouseMoved(2) | activeAlways(128) | inVisibleRect(512) = 643
+            let tracker = makeHoverTracker(
+                () -> {
+                    if (cellGet(m.isVirtualMode) && !cellGet(m.paused) && axIsProcessTrusted()) {
+                        statusMenuSetHovered(sm, statusWorkspaceIndexUnderPointer(sm.buttonPtr, cellGet(sm.workspaceHitRects)))
+                    } else {
+                        statusMenuSetHovered(sm, None)
+                    }
+                },
+                () -> statusMenuSetHovered(sm, None)
+            );
+            let trackOwner = keep(tracker);
+            let taRaw = msgSend1Rect1I641Ptr1OptPtr(
+                msgSend0(objcClass("NSTrackingArea"), objcSel("alloc")),
+                objcSel("initWithRect:options:owner:userInfo:"),
+                cgRect(0.0, 0.0, 0.0, 0.0),
+                intToI64(643),
+                trackOwner,
+                None
+            );
+            let taId = idAdopt(taRaw);
+            withId(taId, (tap) -> c_nsAddTrackScoped(btnPtr, objcSel("addTrackingArea:"), tap));
+            let _ = keep(taId);
+            ()
+        },
+        None -> (),
+    };
     sm
 }
 
@@ -1790,8 +1812,10 @@ def statusMenuNew(m: Manager, cfg: Configuration, savePath: String): StatusMenu 
 // Local pointer monitor custom block (NSEvent * _Nullable (^)(NSEvent *))
 // ---------------------------------------------------------------------------
 
+extern noalloc "sdr_objc_block_get_handle" def c_block_get_monitor(blk: Ptr): GCHandle (() -> Void)
+
 def localEventMonitorInvoke(blk: Ptr, ev: Ptr): Ptr = {
-    let f: () -> Void = gcHandleGet(objcBlockHandle(blk));
+    let f = sys.gc.deref(c_block_get_monitor(blk));
     f();
     ev
 }
@@ -1802,7 +1826,7 @@ def localEventMonitorInvoke(blk: Ptr, ev: Ptr): Ptr = {
 
 def gShutdownFn: Cell (Option (() -> Void)) = cellNew(None)
 
-def signalShutdownTramp(_ctx: Ptr): Void = withAutoreleasePool(() -> {
+def signalShutdownTramp(_ctx: Option Ptr): Void = withAutoreleasePool(() -> {
     match cellGet(gShutdownFn) {
         Some(f) -> f(),
         None -> exit(0),
@@ -1859,7 +1883,7 @@ def main(): Void = withAutoreleasePool(() -> {
     // 0b. Isolated SMAppService login-item integration probe (only runs inside local.talus.testing.login bundle)
     if (listContainsBy(cliArgs, "--probe-login-item", eqStr)) {
         let mb = msgSend0(objcClass("NSBundle"), objcSel("mainBundle"));
-        let bid = fromNSStringPtr(msgSend0(mb, objcSel("bundleIdentifier")));
+        let bid = fromNSStringPtr(msgSend0Opt(mb, objcSel("bundleIdentifier")));
         if (bid != "local.talus.testing.login") {
             eprintLn("Refusing to run --probe-login-item outside local.talus.testing.login bundle (got: " + bid + ")");
             exit(1)
@@ -1955,7 +1979,7 @@ def main(): Void = withAutoreleasePool(() -> {
             _ -> (),
         });
         match initialTab { Some(t) -> cellSet(ctrl.viewModel.selectedTab, t), None -> () };
-        cellSet(ctrl.onClose, Some(() -> msgSendVoid1Ptr(app, objcSel("terminate:"), ptrNull())));
+        cellSet(ctrl.onClose, Some(() -> msgSendVoid1OptPtr(app, objcSel("terminate:"), None)));
         settingsControllerShow(ctrl);
         msgSendVoid0(app, objcSel("run"));
         exit(0)
@@ -1977,7 +2001,7 @@ def main(): Void = withAutoreleasePool(() -> {
             if (openSettingsOnLaunch || isBundleApp()) {
                 let dnc = msgSend0(objcClass("NSDistributedNotificationCenter"), objcSel("defaultCenter"));
                 withId(nsString("local.talus.openSettings"), (np) ->
-                    c_nsDistPost(dnc, objcSel("postNotificationName:object:userInfo:deliverImmediately:"), np, ptrNull(), ptrNull(), true)
+                    c_nsDistPost(dnc, objcSel("postNotificationName:object:userInfo:deliverImmediately:"), np, None, None, true)
                 );
                 exit(0)
             } else {
@@ -2122,7 +2146,7 @@ def main(): Void = withAutoreleasePool(() -> {
     cellSet(statusMenu.onReloadConfig, Some(() -> reloadFromDisk(true)));
     cellSet(statusMenu.onQuit, Some(() -> {
         performCleanShutdown();
-        msgSendVoid1Ptr(app, objcSel("terminate:"), ptrNull())
+        msgSendVoid1OptPtr(app, objcSel("terminate:"), None)
     }));
     cellSet(statusMenu.onOpenConfigFile, Some(() -> {
         let sp = cellGet(resCell).savePath;
@@ -2131,15 +2155,22 @@ def main(): Void = withAutoreleasePool(() -> {
             cellSet(watchedPathCell, sp);
             cellSet(watchedMtimeCell, match fileMtimeMs(sp) { Ok(v) -> v, Err(_) -> intToI64(0) })
         } else ();
-        let url = withId(nsString(sp), (pp) -> c_nsFileUrlWithPath(objcClass("NSURL"), objcSel("fileURLWithPath:"), pp));
+        let urlOpt = withId(nsString(sp), (pp) -> c_nsFileUrlWithPath(objcClass("NSURL"), objcSel("fileURLWithPath:"), pp));
         let ws = msgSend0(objcClass("NSWorkspace"), objcSel("sharedWorkspace"));
-        if (!ptrIsNull(url) && !ptrIsNull(c_nsUrlForAppToOpen(ws, objcSel("URLForApplicationToOpenURL:"), url))) {
-            let _ = c_nsOpenUrl(ws, objcSel("openURL:"), url);
-            ()
-        } else {
+        let opened = match urlOpt {
+            Some(url) -> match c_nsUrlForAppToOpen(ws, objcSel("URLForApplicationToOpenURL:"), url) {
+                Some(_) -> {
+                    let _ = c_nsOpenUrl(ws, objcSel("openURL:"), url);
+                    true
+                },
+                None -> false,
+            },
+            None -> false,
+        };
+        if (!opened) {
             let _ = procSpawn(command("/usr/bin/open", ["-t", sp]));
             ()
-        }
+        } else ()
     }));
 
     // Central main-thread event dispatcher (executor completions + custom signals)
@@ -2193,18 +2224,18 @@ def main(): Void = withAutoreleasePool(() -> {
     let defNc = msgSend0(objcClass("NSNotificationCenter"), objcSel("defaultCenter"));
     let termBlk = keepBlk(objcBlock1Ptr((_note) -> performCleanShutdown()));
     let _ = withId(nsString("NSApplicationWillTerminateNotification"), (np) ->
-        withForeignPtr(termBlk, (bp) -> c_nsNotifAddObs(defNc, objcSel("addObserverForName:object:queue:usingBlock:"), np, ptrNull(), mainOpQ, bp))
+        withForeignPtr(termBlk, (bp) -> c_nsNotifAddObs(defNc, objcSel("addObserverForName:object:queue:usingBlock:"), np, None, mainOpQ, bp))
     );
 
     // DistributedNotificationCenter: local.talus.openSettings & com.apple.screenIsUnlocked
     let distNc = msgSend0(objcClass("NSDistributedNotificationCenter"), objcSel("defaultCenter"));
     let openSetBlk = keepBlk(objcBlock1Ptr((_note) -> openSettingsWindow()));
     let _ = withId(nsString("local.talus.openSettings"), (np) ->
-        withForeignPtr(openSetBlk, (bp) -> c_nsNotifAddObs(distNc, objcSel("addObserverForName:object:queue:usingBlock:"), np, ptrNull(), mainOpQ, bp))
+        withForeignPtr(openSetBlk, (bp) -> c_nsNotifAddObs(distNc, objcSel("addObserverForName:object:queue:usingBlock:"), np, None, mainOpQ, bp))
     );
     let unlockBlk = keepBlk(objcBlock1Ptr((_note) -> scheduleDelayedSignal(200, kSignalDelayedUnlockRefresh())));
     let _ = withId(nsString("com.apple.screenIsUnlocked"), (np) ->
-        withForeignPtr(unlockBlk, (bp) -> c_nsNotifAddObs(distNc, objcSel("addObserverForName:object:queue:usingBlock:"), np, ptrNull(), mainOpQ, bp))
+        withForeignPtr(unlockBlk, (bp) -> c_nsNotifAddObs(distNc, objcSel("addObserverForName:object:queue:usingBlock:"), np, None, mainOpQ, bp))
     );
 
     // NSWorkspace notifications
@@ -2224,15 +2255,20 @@ def main(): Void = withAutoreleasePool(() -> {
                 let isDelayed = nName == "NSWorkspaceActiveSpaceDidChangeNotification" || nName == "NSWorkspaceScreensDidWakeNotification";
                 let blk = keepBlk(objcBlock1Ptr((note) -> {
                     managerObserveApplications(manager);
-                    let ui = msgSend0(note, objcSel("userInfo"));
-                    let appObj = if (ptrIsNull(ui)) ptrNull() else nsDictGet(ui, "NSWorkspaceApplicationKey");
-                    let pidOpt = if (ptrIsNull(appObj)) None else Some(msgSendInt0(appObj, objcSel("processIdentifier")));
+                    let appObjOpt = match msgSend0Opt(note, objcSel("userInfo")) {
+                        Some(ui) -> nsDictGet(ui, "NSWorkspaceApplicationKey"),
+                        None -> None,
+                    };
+                    let pidOpt = match appObjOpt {
+                        Some(appObj) -> Some(msgSendInt0(appObj, objcSel("processIdentifier"))),
+                        None -> None,
+                    };
                     managerScheduleRefresh(manager, pidOpt);
                     reqStatusUpdate();
                     if (isDelayed) scheduleDelayedSignal(400, kSignalDelayedSpaceRefresh()) else ()
                 }));
                 let _ = withId(nsString(nName), (np) ->
-                    withForeignPtr(blk, (bp) -> c_nsNotifAddObs(wsNc, objcSel("addObserverForName:object:queue:usingBlock:"), np, ptrNull(), mainOpQ, bp))
+                    withForeignPtr(blk, (bp) -> c_nsNotifAddObs(wsNc, objcSel("addObserverForName:object:queue:usingBlock:"), np, None, mainOpQ, bp))
                 );
                 cellSet(cwn, rn)
             },
@@ -2241,20 +2277,25 @@ def main(): Void = withAutoreleasePool(() -> {
     };
 
     let actBlk = keepBlk(objcBlock1Ptr((note) -> {
-        let ui = msgSend0(note, objcSel("userInfo"));
-        let appObj = if (ptrIsNull(ui)) ptrNull() else nsDictGet(ui, "NSWorkspaceApplicationKey");
-        if (!ptrIsNull(appObj)) managerHandleAppActivated(manager, appObj) else ();
+        let appObjOpt = match msgSend0Opt(note, objcSel("userInfo")) {
+            Some(ui) -> nsDictGet(ui, "NSWorkspaceApplicationKey"),
+            None -> None,
+        };
+        match appObjOpt {
+            Some(appObj) -> managerHandleAppActivated(manager, appObj),
+            None -> (),
+        };
         reqStatusUpdate()
     }));
     let _ = withId(nsString("NSWorkspaceDidActivateApplicationNotification"), (np) ->
-        withForeignPtr(actBlk, (bp) -> c_nsNotifAddObs(wsNc, objcSel("addObserverForName:object:queue:usingBlock:"), np, ptrNull(), mainOpQ, bp))
+        withForeignPtr(actBlk, (bp) -> c_nsNotifAddObs(wsNc, objcSel("addObserverForName:object:queue:usingBlock:"), np, None, mainOpQ, bp))
     );
 
     // Global & local pointer monitors: leftMouseDown(1<<1=2) | rightMouseDown(1<<3=8) | otherMouseDown(1<<25=33554432)
     let ptrMask = intToI64(2 | 8 | 0x0200_0000);
     let globalPtrBlk = keepBlk(objcBlock1Ptr((_ev) -> managerNotePointerIntent(manager)));
     let _ = withForeignPtr(globalPtrBlk, (bp) -> c_nsEventAddGlobal(objcClass("NSEvent"), objcSel("addGlobalMonitorForEventsMatchingMask:handler:"), ptrMask, bp));
-    let localPtrBlk = keepBlk(objcBlockCustom(cFnPtr(localEventMonitorInvoke), gcHandleNew(() -> managerNotePointerIntent(manager))));
+    let localPtrBlk = keepBlk(objcBlockCustom(fnPtrRaw(fnPtrTyped(localEventMonitorInvoke)), sys.gc.raw(sys.gc.pin(() -> managerNotePointerIntent(manager)))));
     let _ = withForeignPtr(localPtrBlk, (bp) -> c_nsEventAddLocal(objcClass("NSEvent"), objcSel("addLocalMonitorForEventsMatchingMask:handler:"), ptrMask, bp));
 
     // Carbon hotkeys
@@ -2283,7 +2324,7 @@ def main(): Void = withAutoreleasePool(() -> {
         reqStatusUpdate()
     });
     let _ = withId(timerTgt, (tp) ->
-        c_nsTimerSched(objcClass("NSTimer"), objcSel("scheduledTimerWithTimeInterval:target:selector:userInfo:repeats:"), 2.0, tp, actionTargetSel(), ptrNull(), true)
+        c_nsTimerSched(objcClass("NSTimer"), objcSel("scheduledTimerWithTimeInterval:target:selector:userInfo:repeats:"), 2.0, tp, actionTargetSel(), None, true)
     );
 
     // SIGINT & SIGTERM clean shutdown via libdispatch signal sources
@@ -2293,14 +2334,17 @@ def main(): Void = withAutoreleasePool(() -> {
     }));
     let _ = c_posix_signal(kSigInt(), sigIgnPtr());
     let _ = c_posix_signal(kSigTerm(), sigIgnPtr());
-    let sigType = dispatchSourceTypeSignal();
-    let mainQ = dispatchMainQueue();
-    let sigIntSrc = c_dispatch_source_create(sigType, intToI64(kSigInt()), intToI64(0), mainQ);
-    let sigTermSrc = c_dispatch_source_create(sigType, intToI64(kSigTerm()), intToI64(0), mainQ);
-    c_dispatch_source_set_event_handler_f(sigIntSrc, cFnPtr(signalShutdownTramp));
-    c_dispatch_source_set_event_handler_f(sigTermSrc, cFnPtr(signalShutdownTramp));
-    c_dispatch_resume(sigIntSrc);
-    c_dispatch_resume(sigTermSrc);
+    match (dispatchSourceTypeSignal(), dispatchMainQueue()) {
+        (Some(sigType), Some(mainQ)) -> {
+            let sigIntSrc = c_dispatch_source_create(sigType, intToI64(kSigInt()), intToI64(0), mainQ);
+            let sigTermSrc = c_dispatch_source_create(sigType, intToI64(kSigTerm()), intToI64(0), mainQ);
+            c_dispatch_source_set_event_handler_f(sigIntSrc, fnPtrRaw(fnPtrTyped(signalShutdownTramp)));
+            c_dispatch_source_set_event_handler_f(sigTermSrc, fnPtrRaw(fnPtrTyped(signalShutdownTramp)));
+            c_dispatch_resume(sigIntSrc);
+            c_dispatch_resume(sigTermSrc)
+        },
+        _ -> (),
+    };
 
     // Kick off initial status render, window discovery, and optional Settings window
     statusMenuUpdateNow(statusMenu);

@@ -1,10 +1,12 @@
 name = "talus"
 version = "0.2.0"
-entry = "src/main.gsa"
+entry = "src/main.sdr"
 src_dir = "src"
 
 [deps]
-objc = { git = "github.com/geisha-lang/objc.gsa", version = "0.1.0" }
+objc = { git = "github.com/sidra-lang/objc.sdr", version = "0.2.0" }
+toml = { git = "github.com/sidra-lang/toml.sdr", version = "0.2.0" }
+json = { git = "github.com/sidra-lang/json.sdr", version = "0.2.0" }
 
 [target.native]
 link_flags = [

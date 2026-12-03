@@ -17,7 +17,7 @@ use sys.proc.{
     Signal, SigTerm, SigKill,
     Child, Pipe, ExitStatus, Exited,
     command, cmdEnv, cmdStdio, cmdOwnGroup,
-    spawn as procSpawn, childTryWait, childWait, childSignal,
+    spawn as procSpawn, childPid, childStdout, childTryWait, childWait, childSignal,
     pipeReadPtr, pipeClose
 }
 use config.{StatusCommand, expandTilde}
@@ -172,7 +172,7 @@ pub def statusCommandsValue(eng: StatusCommandsEngine, index: Int, block: Status
                     mvarPut(eng.slots, upsertSlot(curSlots, runningSlot));
 
                     let capturedBox: MVar String = mvarNew("");
-                    match child.stdout {
+                    match childStdout(child) {
                         Some(p) -> {
                             let _ = spawnTask(() -> {
                                 let raw = readCappedAndDrain(p);
@@ -187,7 +187,7 @@ pub def statusCommandsValue(eng: StatusCommandsEngine, index: Int, block: Status
                     let slotsRef = eng.slots;
                     let stoppedRef = eng.stopped;
                     let cbRef = eng.onChange;
-                    let childPid = child.pid;
+                    let pid = childPid(child);
                     let _ = spawnTask(() -> {
                         let startMs = monotonicMs();
                         let timedOut = cellNew(false);
@@ -241,7 +241,7 @@ pub def statusCommandsValue(eng: StatusCommandsEngine, index: Int, block: Status
                             let wakeMs: Cell (Option Int64) = cellNew(None);
                             match findSlot(sList, index) {
                                 Some(sl) -> match sl.runningChild {
-                                    Some(rc) if (rc.pid == childPid) -> {
+                                    Some(rc) if (childPid(rc) == pid) -> {
                                         if (sl.text != newText) cellSet(changed, true) else ();
                                         let updatedSlot = CommandSlot {
                                             index: index,

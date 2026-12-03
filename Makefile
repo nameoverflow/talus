@@ -1,28 +1,28 @@
 .PHONY: all clean app dist install install-man man-lint setup-cert test check deployment-test settings-preview status-cleanup-test integration-test
 
-GEISHA ?= $(shell command -v geisha || echo $(HOME)/.geisha/bin/geisha)
+SIDRA ?= $(shell command -v sidra || echo $(HOME)/.sidra/bin/sidra)
 CERT_NAME ?= Talus Local Code Signing
 CODESIGN_IDENTITY ?= auto
 MACOS_DEPLOYMENT_TARGET = 15.0
 SWIFTC = swiftc -target $(shell uname -m)-apple-macosx$(MACOS_DEPLOYMENT_TARGET)
 export MACOSX_DEPLOYMENT_TARGET = $(MACOS_DEPLOYMENT_TARGET)
 
-GSA_SOURCES = geisha.toml $(wildcard src/*.gsa) $(wildcard src/macos/*.gsa)
+SDR_SOURCES = sidra.toml $(wildcard src/*.sdr) $(wildcard src/macos/*.sdr)
 
 all: build/talus
 
 check:
-	$(GEISHA) check
+	$(SIDRA) check
 
-build/talus: Makefile $(GSA_SOURCES)
+build/talus: Makefile $(SDR_SOURCES)
 	mkdir -p build
-	$(GEISHA) build -o $@
+	$(SIDRA) build -o $@
 
 clean:
 	rm -rf build
 
 test: deployment-test
-	$(GEISHA) test
+	$(SIDRA) test
 
 build/Talus.icns: build/talus
 	mkdir -p build/Talus.iconset
@@ -39,13 +39,13 @@ setup-cert:
 
 app: build/Talus.app deployment-test
 
-build/Talus.app: Makefile $(GSA_SOURCES) Resources/Info.plist build/Talus.icns
+build/Talus.app: Makefile $(SDR_SOURCES) Resources/Info.plist build/Talus.icns
 	mkdir -p build
-	$(GEISHA) build --target macos-app -o $@
+	$(SIDRA) build --target macos-app -o $@
 	@if [ "$(CODESIGN_IDENTITY)" != "auto" ]; then \
 	  echo "Signing $@ with explicit identity: $(CODESIGN_IDENTITY)"; \
 	  codesign --force --sign "$(CODESIGN_IDENTITY)" "$@"; \
-	elif [ ! -f geisha.local.toml ]; then \
+	elif [ ! -f sidra.local.toml ]; then \
 	  id="$$(sh Scripts/resolve-codesign-identity.sh "$(CODESIGN_IDENTITY)" "$(CERT_NAME)")"; \
 	  echo "Signing $@ with identity: $$id"; \
 	  codesign --force --sign "$$id" "$@"; \

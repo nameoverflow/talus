@@ -1,4 +1,4 @@
-/// Comprehensive unit test suite for all pure Geisha Talus core modules.
+/// Comprehensive unit test suite for all pure Sidra Talus core modules.
 
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
@@ -270,7 +270,7 @@ def testVirtualWorkspacesAndSessionWriter(): Result Void String = {
     assertTrue("vw reconcile", changed && listLen(shifted) == 0 && listEqualsBy(vwActiveWindows(eng), ["D", "B"], eqStr) && optEqBy(vwActiveFocused(eng, eqStr), Some("D"), eqStr))?;
 
     // SessionWriter coalescing + retry + flush + stop
-    let tmpDir = "/tmp/talus-gsa-writer-" + intToStr(i64ToInt(monotonicMs() % intToI64(1000000)));
+    let tmpDir = "/tmp/talus-sdr-writer-" + intToStr(i64ToInt(monotonicMs() % intToI64(1000000)));
     mkdirAll(tmpDir)?;
     let blocker = tmpDir + "/blocked";
     writeFile(blocker, "not a dir")?;
@@ -450,7 +450,7 @@ def runSuite(): Result Void String = {
 }
 
 def main(): Void = {
-    printLn("Running Talus pure-Geisha core test suite...");
+    printLn("Running Talus pure-Sidra core test suite...");
     match runSuite() {
         Ok(_) -> printLn("All Talus core tests passed!"),
         Err(e) -> { eprintLn("FAIL: " + e); exit(1) },

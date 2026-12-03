@@ -73,7 +73,7 @@ template = "%spaces%  <fc=#89CFC2><sf=rectangle.split.2x1> %layout%</fc>  <sf=cl
 
 ## 3. Asynchronous Status Commands (`[[status.commands]]`)
 
-External commands run asynchronously via Geisha's `sys.proc` inside their own POSIX process group (`cmdOwnGroup`):
+External commands run asynchronously via Sidra's `sys.proc` inside their own POSIX process group (`cmdOwnGroup`):
 
 - **No implicit shell**: `executable` must be an absolute path (`/bin/date`, `/usr/bin/env`, `/opt/homebrew/bin/...`) and `arguments` is passed verbatim as `argv`.
 - **Bounded output**: stdout is drained safely up to 4 KB to prevent pipe deadlocks or SIGPIPE.
@@ -116,7 +116,7 @@ Every status command receives the current window-manager snapshot in the environ
 }
 ```
 
-Set `on_change = true` and `markup = true` to let a script (Python, Haskell, Geisha, etc.) render the entire menu bar reactively on every Space, layout, focus, count, or pause change:
+Set `on_change = true` and `markup = true` to let a script (Python, Haskell, Sidra, etc.) render the entire menu bar reactively on every Space, layout, focus, count, or pause change:
 
 ```toml
 [status]

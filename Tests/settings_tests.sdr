@@ -1,4 +1,4 @@
-/// Verification suite for Talus AppKit SettingsViewModel & UI previews (`tests/settings_tests.gsa`).
+/// Verification suite for Talus AppKit SettingsViewModel & UI previews (`tests/settings_tests.sdr`).
 
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
@@ -44,7 +44,7 @@ def testArgumentParser(): Result Void String = {
 }
 
 def testViewModelSaveAndPresets(): Result Void String = withAutoreleasePool(() -> {
-    let dir = "/tmp/talus-gsa-settings-test-" + intToStr(i64ToInt(nowMs() % intToI64(1_000_000)));
+    let dir = "/tmp/talus-sdr-settings-test-" + intToStr(i64ToInt(nowMs() % intToI64(1_000_000)));
     let _ = mkdirAll(dir);
     let cfgPath = dir + "/config.toml";
     let initToml = "# user header comment\n[layout]\nmaster_ratio = 0.50\n";

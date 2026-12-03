@@ -17,7 +17,7 @@
 
 ---
 
-**Talus** is an XMonad-inspired tiling window manager for **macOS 15+ (Apple Silicon)**—written in **100% pure [Geisha](https://github.com/geisha-lang/geisha.gsa)** using [`objc.gsa`](https://github.com/geisha-lang/objc.gsa), native AppKit, Accessibility (`AXUIElement`), Carbon hotkeys, and `SMAppService`. No X11, no SIP changes, no process injection, no Rust, and no Swift.
+**Talus** is an XMonad-inspired tiling window manager for **macOS 15+ (Apple Silicon)**—written in **100% pure [Sidra](https://github.com/sidra-lang/sidra.sdr)** using [`objc.sdr`](https://github.com/sidra-lang/objc.sdr), native AppKit, Accessibility (`AXUIElement`), Carbon hotkeys, and `SMAppService`. No X11, no SIP changes, no process injection, no Rust, and no Swift.
 
 <sub>Named after the geological <em>talus</em> slope—interlocking stones resting at their natural angle of repose, settled cleanly with nothing forced out of place.</sub>
 
@@ -63,7 +63,7 @@
 ### 1. Download or Build
 
 - **Prebuilt Apple Silicon app**: Download `Talus-macos-arm64.zip` from [GitHub Releases](https://github.com/nameoverflow/talus/releases), unzip, and move `Talus.app` to `/Applications`. (Ad-hoc signed, not notarized; allow on first launch via System Settings → Privacy & Security if prompted.)
-- **Build from source** (requires macOS 15+, Xcode Command Line Tools, and [`geisha`](https://github.com/geisha-lang/geisha.gsa)):
+- **Build from source** (requires macOS 15+, Xcode Command Line Tools, and [`sidra`](https://github.com/sidra-lang/sidra.sdr)):
 
 ```sh
 git clone https://github.com/nameoverflow/talus.git
@@ -150,7 +150,7 @@ The default modifier chord `<Mod>` is `Control + Option` (`⌃⌥`), customizabl
 | [**User Manual**](docs/MANUAL.md) | Installation, Accessibility & local signing, layouts, virtual workspaces, Launch at Login, CLI flags, environment variables, and troubleshooting |
 | [**Configuration Reference**](docs/CONFIGURATION.md) | Complete normative reference for `~/.talus.toml`, path precedence, JSON migration, validation bounds, and rules recipes |
 | [**Status Bar & Scripting Guide**](docs/STATUS_BAR.md) | Templates, `<fc>`/`<box>`/`<fn>`/`<sf>` markup grammar, async `[[status.commands]]`, `TALUS_STATUS_JSON`, `state_file`, and custom scripts |
-| [**Architecture & Internals**](docs/ARCHITECTURE.md) | Pure Geisha core, per-PID `std.actor` concurrency, focus delivery, AX animation guard, `objc.gsa` ownership, and testing strategy |
+| [**Architecture & Internals**](docs/ARCHITECTURE.md) | Pure Sidra core, per-PID `std.actor` concurrency, focus delivery, AX animation guard, `objc.sdr` ownership, and testing strategy |
 | [**UNIX Man Pages (`man/`)**](man/talus.1) | Native BSD/macOS manual pages: `man/talus.1` (`talus(1)`) and `man/talus.toml.5` (`talus.toml(5)`) |
 | [**Examples (`Examples/`)**](Examples/) | Ready-to-use `status-compact.toml`, `status-powerline.toml`, `status.py`, and `clock.hs` |
 
@@ -165,22 +165,22 @@ man ./man/talus.toml.5
 
 ## Repository Structure
 
-Talus is implemented end-to-end in Geisha (`src/`) with [`github.com/geisha-lang/objc.gsa`](https://github.com/geisha-lang/objc.gsa) locked in `geisha.lock`:
+Talus is implemented end-to-end in Sidra (`src/`) with [`github.com/sidra-lang/objc.sdr`](https://github.com/sidra-lang/objc.sdr) locked in `sidra.lock`:
 
 | Path | Responsibility |
 | --- | --- |
-| `src/layout.gsa` | Pure `Tall`, `Mirror Tall`, and `Full` geometry with outer/inner gaps and area conservation |
-| `src/screen_geometry.gsa` | Multi-display coordinate transforms and 1px corner parking calculations |
-| `src/window_stack.gsa`, `src/window_history.gsa` | XMonad-style circular focus/swap stack and MRU focus history |
-| `src/virtual_workspaces.gsa`, `src/session_writer.gsa` | Virtual workspace state machine and coalesced `0o600` atomic session persistence |
-| `src/config.gsa` | TOML/JSON decoding, strict validation, path resolution, and comment-preserving `std.toml.patch` writer |
-| `src/status_markup.gsa`, `src/status_commands.gsa` | Template expansion, `<fc>/<box>/<fn>/<sf>` parser, pointer hit-testing, and `sys.proc` process-group command runner |
-| `src/manager.gsa` | Pure `ManagerCore` state machine uniting layouts, rules, workspaces, focus guards, and keybindings |
-| `src/macos/executor.gsa`, `src/macos/window_discovery.gsa` | Per-PID `Actor AppExecState` parallel AX discovery & coalesced geometry executor (`Send`-checked) |
-| `src/macos/ax_io.gsa`, `src/macos/window_focus.gsa`, `src/macos/spaces.gsa` | AX geometry I/O with `AXEnhancedUserInterface` guard & read-back settle, `_SLPSGetFrontProcess` focus, SkyLight Spaces |
-| `src/macos/appkit.gsa`, `src/macos/launch_at_login.gsa` | AppKit bridge, `SMAppService.mainApp` Login Item integration, and macOS FFI (`src/macos/ffi.gsa`) |
-| `src/status_render.gsa`, `src/icon_gen.gsa`, `src/settings_ui.gsa` | Vector app/menu icons, rich `NSStatusItem` rendering, and native AppKit Settings window with live previews |
-| `src/main.gsa` | Application bootstrap, Carbon hotkeys, AX observers, file-watch hot reload, and CLI entry points |
+| `src/layout.sdr` | Pure `Tall`, `Mirror Tall`, and `Full` geometry with outer/inner gaps and area conservation |
+| `src/screen_geometry.sdr` | Multi-display coordinate transforms and 1px corner parking calculations |
+| `src/window_stack.sdr`, `src/window_history.sdr` | XMonad-style circular focus/swap stack and MRU focus history |
+| `src/virtual_workspaces.sdr`, `src/session_writer.sdr` | Virtual workspace state machine and coalesced `0o600` atomic session persistence |
+| `src/config.sdr` | TOML/JSON decoding, strict validation, path resolution, and comment-preserving `std.toml.patch` writer |
+| `src/status_markup.sdr`, `src/status_commands.sdr` | Template expansion, `<fc>/<box>/<fn>/<sf>` parser, pointer hit-testing, and `sys.proc` process-group command runner |
+| `src/manager.sdr` | Pure `ManagerCore` state machine uniting layouts, rules, workspaces, focus guards, and keybindings |
+| `src/macos/executor.sdr`, `src/macos/window_discovery.sdr` | Per-PID `Actor AppExecState` parallel AX discovery & coalesced geometry executor (`Send`-checked) |
+| `src/macos/ax_io.sdr`, `src/macos/window_focus.sdr`, `src/macos/spaces.sdr` | AX geometry I/O with `AXEnhancedUserInterface` guard & read-back settle, `_SLPSGetFrontProcess` focus, SkyLight Spaces |
+| `src/macos/appkit.sdr`, `src/macos/launch_at_login.sdr` | AppKit bridge, `SMAppService.mainApp` Login Item integration, and macOS FFI (`src/macos/ffi.sdr`) |
+| `src/status_render.sdr`, `src/icon_gen.sdr`, `src/settings_ui.sdr` | Vector app/menu icons, rich `NSStatusItem` rendering, and native AppKit Settings window with live previews |
+| `src/main.sdr` | Application bootstrap, Carbon hotkeys, AX observers, file-watch hot reload, and CLI entry points |
 
 ---
 
@@ -188,7 +188,7 @@ Talus is implemented end-to-end in Geisha (`src/`) with [`github.com/geisha-lang
 
 ```sh
 make check                           # Static typecheck (HM + exhaustiveness + Send)
-make test                            # Builds Talus.app, verifies minos 15.0, runs all 3 Geisha test suites
+make test                            # Builds Talus.app, verifies minos 15.0, runs all 3 Sidra test suites
 make status-cleanup-test             # Verifies status subprocess process-group cleanup on exit
 make integration-test                # Live desktop smoke test (requires unlocked desktop + Accessibility)
 make launch-at-login-integration-test # Isolated SMAppService register/read/unregister probe
@@ -196,4 +196,4 @@ make settings-preview                # Renders 2x Retina dark/light Settings scr
 make dist                            # Builds clean ad-hoc signed build/Talus-macos.zip
 ```
 
-GitHub Actions (`.github/workflows/release.yml`) bootstraps `geisha` on `macos-15`, verifies `make all test status-cleanup-test app CODESIGN_IDENTITY=-`, validates the packaged ZIP (`codesign --verify --deep --strict`, `lipo -archs = arm64`, bundle version), and publishes releases automatically on `vMAJOR.MINOR.PATCH` tags.
+GitHub Actions (`.github/workflows/release.yml`) bootstraps `sidra` on `macos-15`, verifies `make all test status-cleanup-test app CODESIGN_IDENTITY=-`, validates the packaged ZIP (`codesign --verify --deep --strict`, `lipo -archs = arm64`, bundle version), and publishes releases automatically on `vMAJOR.MINOR.PATCH` tags.

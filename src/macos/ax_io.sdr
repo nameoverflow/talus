@@ -73,24 +73,24 @@ pub def axGetFrame(el: ForeignPtr): Option Rect = {
         let pairFromBatch: Option (Float, Float, Float, Float) = match batchOpt {
             Some(batchFp) -> withForeignPtr(batchFp, (bp) ->
                 if (c_CFArrayGetCount(bp) == intToI64(2)) {
-                    let p0 = c_CFArrayGetValueAtIndex(bp, intToI64(0));
-                    let p1 = c_CFArrayGetValueAtIndex(bp, intToI64(1));
-                    if (!ptrIsNull(p0) && !ptrIsNull(p1)) {
-                        withAlloca(16, (ptBuf) ->
-                            withAlloca(16, (szBuf) -> {
-                                let okP = c_AXValueGetValueRaw(p0, kAXValueTypeCGPoint(), ptBuf) != 0;
-                                let okS = c_AXValueGetValueRaw(p1, kAXValueTypeCGSize(), szBuf) != 0;
-                                if (okP && okS) {
-                                    Some((
-                                        scopedPtrReadF64Le(ptBuf, 0),
-                                        scopedPtrReadF64Le(ptBuf, 8),
-                                        scopedPtrReadF64Le(szBuf, 0),
-                                        scopedPtrReadF64Le(szBuf, 8)
-                                    ))
-                                } else None
-                            })
-                        )
-                    } else None
+                    match (c_CFArrayGetValueAtIndex(bp, intToI64(0)), c_CFArrayGetValueAtIndex(bp, intToI64(1))) {
+                        (Some(p0), Some(p1)) ->
+                            withAlloca(16, (ptBuf) ->
+                                withAlloca(16, (szBuf) -> {
+                                    let okP = c_AXValueGetValueRaw(p0, kAXValueTypeCGPoint(), ptBuf) != 0;
+                                    let okS = c_AXValueGetValueRaw(p1, kAXValueTypeCGSize(), szBuf) != 0;
+                                    if (okP && okS) {
+                                        Some((
+                                            scopedPtrReadF64Le(ptBuf, 0),
+                                            scopedPtrReadF64Le(ptBuf, 8),
+                                            scopedPtrReadF64Le(szBuf, 0),
+                                            scopedPtrReadF64Le(szBuf, 8)
+                                        ))
+                                    } else None
+                                })
+                            ),
+                        _ -> None,
+                    }
                 } else None
             ),
             None -> None,
@@ -200,12 +200,13 @@ pub def withoutAXAnimationsForApp(app: ForeignPtr, body: () -> r): r = {
     let attr = nsString("AXEnhancedUserInterface");
     let io = AnimationAccess {
         read: () -> axCopyBool(app, "AXEnhancedUserInterface"),
-        write: (enabled) -> {
-            let bVal = if (enabled) cfBooleanTrue() else cfBooleanFalse();
-            withForeignPtr(app, (ap) ->
-                withId(attr, (atp) -> c_AXUIElementSetAttributeValue(ap, atp, bVal))
-            )
-        },
+        write: (enabled) ->
+            match (if (enabled) cfBooleanTrue() else cfBooleanFalse()) {
+                Some(bVal) -> withForeignPtr(app, (ap) ->
+                    withId(attr, (atp) -> c_AXUIElementSetAttributeValue(ap, atp, bVal))
+                ),
+                None -> kAXErrorFailure(),
+            },
     };
     withAnimationGuard(io, body)
 }

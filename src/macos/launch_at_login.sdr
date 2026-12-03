@@ -5,8 +5,8 @@
 
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
-use objc.{objcClass, objcSel, fromNSStringPtr, msgSend0, msgSendI64_0, msgSendVoid0}
-use macos.ffi.{msgSendBool1PtrOut, readPtrAt}
+use objc.{objcSel, fromNSStringPtr, msgSendI64_0, msgSendVoid0}
+use macos.ffi.{objcClassOpt, msgSend0Opt, msgSendBool1PtrOut, readPtrAt}
 
 /// Mirrors `SMAppServiceStatus` (`NSInteger`).
 pub data LoginStatus {
@@ -39,55 +39,55 @@ pub data LaunchAtLoginService {
     }
 }
 
-def nsErrorDescription(errPtr: Ptr): String =
-    if (ptrIsNull(errPtr)) "未知错误"
-    else {
-        let desc = msgSend0(errPtr, objcSel("localizedDescription"));
-        let s = fromNSStringPtr(desc);
-        if (strLen(s) > 0) s else "未知错误"
+def nsErrorDescription(errOpt: Option Ptr): String =
+    match errOpt {
+        None -> "未知错误",
+        Some(errPtr) -> {
+            let desc = msgSend0Opt(errPtr, objcSel("localizedDescription"));
+            let s = fromNSStringPtr(desc);
+            if (strLen(s) > 0) s else "未知错误"
+        },
     }
 
-/// Live `SMAppService.mainApp` implementation via `objc.gsa`.
+/// Live `SMAppService.mainApp` implementation via `objc.sdr`.
 pub def systemLaunchAtLoginService(): LaunchAtLoginService = LaunchAtLoginService {
-    status: () -> {
-        let cls = objcClass("SMAppService");
-        if (ptrIsNull(cls)) LoginNotFound
-        else {
-            let mainApp = msgSend0(cls, objcSel("mainAppService"));
-            if (ptrIsNull(mainApp)) LoginNotFound
-            else statusFromRaw(i64ToInt(msgSendI64_0(mainApp, objcSel("status"))))
-        }
-    },
-    register: () -> {
-        let cls = objcClass("SMAppService");
-        if (ptrIsNull(cls)) Err("SMAppService 不可用")
-        else {
-            let mainApp = msgSend0(cls, objcSel("mainAppService"));
-            if (ptrIsNull(mainApp)) Err("SMAppService.mainAppService 不可用")
-            else withAlloca(8, (errBuf) -> {
-                scopedPtrWriteI64Le(errBuf, intToI64(0), intToI64(0));
-                let ok = msgSendBool1PtrOut(mainApp, objcSel("registerAndReturnError:"), errBuf);
-                if (ok) Ok(()) else Err(nsErrorDescription(readPtrAt(errBuf, 0)))
-            })
-        }
-    },
-    unregister: () -> {
-        let cls = objcClass("SMAppService");
-        if (ptrIsNull(cls)) Err("SMAppService 不可用")
-        else {
-            let mainApp = msgSend0(cls, objcSel("mainAppService"));
-            if (ptrIsNull(mainApp)) Err("SMAppService.mainAppService 不可用")
-            else withAlloca(8, (errBuf) -> {
-                scopedPtrWriteI64Le(errBuf, intToI64(0), intToI64(0));
-                let ok = msgSendBool1PtrOut(mainApp, objcSel("unregisterAndReturnError:"), errBuf);
-                if (ok) Ok(()) else Err(nsErrorDescription(readPtrAt(errBuf, 0)))
-            })
-        }
-    },
-    openSystemSettings: () -> {
-        let cls = objcClass("SMAppService");
-        if (!ptrIsNull(cls)) msgSendVoid0(cls, objcSel("openSystemSettingsLoginItems")) else ()
-    },
+    status: () ->
+        match objcClassOpt("SMAppService") {
+            None -> LoginNotFound,
+            Some(cls) -> match msgSend0Opt(cls, objcSel("mainAppService")) {
+                None -> LoginNotFound,
+                Some(mainApp) -> statusFromRaw(i64ToInt(msgSendI64_0(mainApp, objcSel("status")))),
+            },
+        },
+    register: () ->
+        match objcClassOpt("SMAppService") {
+            None -> Err("SMAppService 不可用"),
+            Some(cls) -> match msgSend0Opt(cls, objcSel("mainAppService")) {
+                None -> Err("SMAppService.mainAppService 不可用"),
+                Some(mainApp) -> withAlloca(8, (errBuf) -> {
+                    scopedPtrWriteI64Le(errBuf, intToI64(0), intToI64(0));
+                    let ok = msgSendBool1PtrOut(mainApp, objcSel("registerAndReturnError:"), errBuf);
+                    if (ok) Ok(()) else Err(nsErrorDescription(readPtrAt(errBuf, 0)))
+                }),
+            },
+        },
+    unregister: () ->
+        match objcClassOpt("SMAppService") {
+            None -> Err("SMAppService 不可用"),
+            Some(cls) -> match msgSend0Opt(cls, objcSel("mainAppService")) {
+                None -> Err("SMAppService.mainAppService 不可用"),
+                Some(mainApp) -> withAlloca(8, (errBuf) -> {
+                    scopedPtrWriteI64Le(errBuf, intToI64(0), intToI64(0));
+                    let ok = msgSendBool1PtrOut(mainApp, objcSel("unregisterAndReturnError:"), errBuf);
+                    if (ok) Ok(()) else Err(nsErrorDescription(readPtrAt(errBuf, 0)))
+                }),
+            },
+        },
+    openSystemSettings: () ->
+        match objcClassOpt("SMAppService") {
+            Some(cls) -> msgSendVoid0(cls, objcSel("openSystemSettingsLoginItems")),
+            None -> (),
+        },
 }
 
 pub data LaunchAtLoginModel {
