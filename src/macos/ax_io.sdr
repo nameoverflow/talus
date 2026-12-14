@@ -77,8 +77,8 @@ pub def axGetFrame(el: ForeignPtr): Option Rect = {
                         (Some(p0), Some(p1)) ->
                             withAlloca(16, (ptBuf) ->
                                 withAlloca(16, (szBuf) -> {
-                                    let okP = c_AXValueGetValueRaw(p0, kAXValueTypeCGPoint(), ptBuf) != 0;
-                                    let okS = c_AXValueGetValueRaw(p1, kAXValueTypeCGSize(), szBuf) != 0;
+                                    let okP = c_AXValueGetValueRaw(p0, kAXValueTypeCGPoint(), ptBuf);
+                                    let okS = c_AXValueGetValueRaw(p1, kAXValueTypeCGSize(), szBuf);
                                     if (okP && okS) {
                                         Some((
                                             scopedPtrReadF64Le(ptBuf, 0),
@@ -105,8 +105,8 @@ pub def axGetFrame(el: ForeignPtr): Option Rect = {
                             if (c_CFGetTypeID(pp) == axValType && c_CFGetTypeID(sp) == axValType) {
                                 withAlloca(16, (ptBuf) ->
                                     withAlloca(16, (szBuf) -> {
-                                        let okP = c_AXValueGetValue(pp, kAXValueTypeCGPoint(), ptBuf) != 0;
-                                        let okS = c_AXValueGetValue(sp, kAXValueTypeCGSize(), szBuf) != 0;
+                                        let okP = c_AXValueGetValue(pp, kAXValueTypeCGPoint(), ptBuf);
+                                        let okS = c_AXValueGetValue(sp, kAXValueTypeCGSize(), szBuf);
                                         if (okP && okS) {
                                             Some(rectNew(
                                                 scopedPtrReadF64Le(ptBuf, 0),

@@ -11,8 +11,8 @@ use macos.ffi.{
     kAXErrorSuccess, cfBooleanTrue, objcClassOpt, msgSend1IntOpt, msgSendBool1I64
 }
 
-extern ptr def callGetFrontProcess(fp: Ptr, outPsn: ScopedPtr): Int
-extern ptr def callGetProcessPID(fp: Ptr, psn: ScopedPtr, outPid: ScopedPtr): Int
+extern ptr def callGetFrontProcess(fp: Ptr, outPsn: ScopedPtr): Int32
+extern ptr def callGetProcessPID(fp: Ptr, psn: ScopedPtr, outPid: ScopedPtr): Int32
 
 pub def frontmostPid(): Option Int =
     match dlOpen("/System/Library/Frameworks/Carbon.framework/Carbon") {
@@ -24,9 +24,9 @@ pub def frontmostPid(): Option Int =
                         scopedPtrWriteI32Le(psnBuf, 0, 0);
                         scopedPtrWriteI32Le(psnBuf, 4, 0);
                         scopedPtrWriteI32Le(pidBuf, 0, 0);
-                        let r1 = callGetFrontProcess(gf, psnBuf);
+                        let r1 = i32ToInt(callGetFrontProcess(gf, psnBuf));
                         if (r1 == 0) {
-                            let r2 = callGetProcessPID(gp, psnBuf, pidBuf);
+                            let r2 = i32ToInt(callGetProcessPID(gp, psnBuf, pidBuf));
                             if (r2 == 0) Some(scopedPtrReadI32Le(pidBuf, 0)) else None
                         } else None
                     })

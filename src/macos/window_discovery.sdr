@@ -123,7 +123,7 @@ def readCGVisibleCandidates(): (List VisibleWindowCandidate, List Int) = {
                             match (nsNumberIntOpt(nsDictGetPtrKey(row, kOwnerPid)), nsDictGetPtrKey(row, kBounds)) {
                                 (Some(pid), Some(boundsDict)) -> {
                                     let rectOpt: Option Rect = withAlloca(32, (rectBuf) -> {
-                                        if (c_CGRectMakeWithDictionaryRepresentation(boundsDict, rectBuf) != 0) {
+                                        if (c_CGRectMakeWithDictionaryRepresentation(boundsDict, rectBuf)) {
                                             let x = scopedPtrReadF64Le(rectBuf, 0);
                                             let y = scopedPtrReadF64Le(rectBuf, 8);
                                             let w = scopedPtrReadF64Le(rectBuf, 16);

@@ -15,9 +15,9 @@ use macos.ffi.{
     nsArrayCount, nsArrayObjectAt, nsDictGet, nsNumberIntOpt, nsNumberI64Opt, nsStringOpt
 }
 
-extern ptr def callSLSMainConnectionID(fp: Ptr): Int
-extern ptr def callSLSGetWindowBounds(fp: Ptr, cid: Int, wid: Int, outRect: ScopedPtr): Int
-extern ptr def callSLSCopyManagedDisplaySpaces(fp: Ptr, cid: Int): Option Ptr
+extern ptr def callSLSMainConnectionID(fp: Ptr): Int32
+extern ptr def callSLSGetWindowBounds(fp: Ptr, cid: Int32, wid: Int32, outRect: ScopedPtr): Int32
+extern ptr def callSLSCopyManagedDisplaySpaces(fp: Ptr, cid: Int32): Option Ptr
 
 data SkyLightHandle {
     SkyLightHandle {
@@ -52,7 +52,7 @@ pub def windowServerFrame(windowId: Int): Option Rect =
                     scopedPtrWriteF64Le(rectBuf, 8, 0.0);
                     scopedPtrWriteF64Le(rectBuf, 16, 0.0);
                     scopedPtrWriteF64Le(rectBuf, 24, 0.0);
-                    let err = callSLSGetWindowBounds(getBounds, cid, windowId, rectBuf);
+                    let err = i32ToInt(callSLSGetWindowBounds(getBounds, cid, intToI32(windowId), rectBuf));
                     if (err != 0) None
                     else {
                         let x = scopedPtrReadF64Le(rectBuf, 0);

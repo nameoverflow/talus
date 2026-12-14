@@ -23,9 +23,15 @@ pub extern data CGPoint { x: Float, y: Float }
 pub extern data CGSize { w: Float, h: Float }
 pub extern data CGRect { origin: CGPoint, size: CGSize }
 
-pub extern data ProcessSerialNumber { highLongOfPSN: Int, lowLongOfPSN: Int }
-pub extern data EventTypeSpec { eventClass: Int, eventKind: Int }
-pub extern data EventHotKeyID { signature: Int, id: Int }
+pub extern data ProcessSerialNumber { highLongOfPSN: Int32, lowLongOfPSN: Int32 }
+pub extern data EventTypeSpec { eventClass: Int32, eventKind: Int32 }
+pub extern data EventHotKeyID { signature: Int32, id: Int32 }
+
+pub def eventTypeSpec(eventClass: Int, eventKind: Int): EventTypeSpec =
+    EventTypeSpec { eventClass: intToI32(eventClass), eventKind: intToI32(eventKind) }
+
+pub def eventHotKeyID(signature: Int, id: Int): EventHotKeyID =
+    EventHotKeyID { signature: intToI32(signature), id: intToI32(id) }
 
 pub def cgPoint(x: Float, y: Float): CGPoint = CGPoint { x: x, y: y }
 pub def cgSize(w: Float, h: Float): CGSize = CGSize { w: w, h: h }
@@ -62,10 +68,10 @@ pub def resolveGlobalAddr(symbol: String): Option Ptr =
 
 pub extern "CFRetain" def c_CFRetain(cf: Ptr): Ptr
 pub extern "CFRelease" def c_CFRelease(cf: Ptr): Void
-pub extern "CFEqual" def c_CFEqual(cf1: ScopedPtr, cf2: ScopedPtr): Int
+pub extern "CFEqual" def c_CFEqual(cf1: ScopedPtr, cf2: ScopedPtr): Bool
 pub extern "CFGetTypeID" def c_CFGetTypeID(cf: ScopedPtr): Int64
 pub extern "CFBooleanGetTypeID" def c_CFBooleanGetTypeID(): Int64
-pub extern "CFBooleanGetValue" def c_CFBooleanGetValue(b: ScopedPtr): Int
+pub extern "CFBooleanGetValue" def c_CFBooleanGetValue(b: ScopedPtr): Bool
 pub extern "CFStringGetTypeID" def c_CFStringGetTypeID(): Int64
 pub extern "CFArrayGetTypeID" def c_CFArrayGetTypeID(): Int64
 pub extern "CFArrayGetCount" def c_CFArrayGetCount(arr: ScopedPtr): Int64
@@ -97,7 +103,7 @@ pub def cfRetainOpt(raw: Option Ptr): Option ForeignPtr = match raw {
 }
 
 pub def cfEqual(a: ForeignPtr, b: ForeignPtr): Bool =
-    withForeignPtr(a, (pa) -> withForeignPtr(b, (pb) -> c_CFEqual(pa, pb) != 0))
+    withForeignPtr(a, (pa) -> withForeignPtr(b, (pb) -> c_CFEqual(pa, pb)))
 
 pub def cfBooleanTrue(): Option Ptr = resolveGlobalPtr("kCFBooleanTrue")
 pub def cfBooleanFalse(): Option Ptr = resolveGlobalPtr("kCFBooleanFalse")
@@ -121,7 +127,7 @@ pub def cfValueAsString(fp: ForeignPtr): Option String =
 
 pub def cfValueAsBool(fp: ForeignPtr): Option Bool =
     withForeignPtr(fp, (p) ->
-        if (c_CFGetTypeID(p) == c_CFBooleanGetTypeID()) Some(c_CFBooleanGetValue(p) != 0)
+        if (c_CFGetTypeID(p) == c_CFBooleanGetTypeID()) Some(c_CFBooleanGetValue(p))
         else None
     )
 
@@ -134,10 +140,19 @@ pub def cfValueAsBool(fp: ForeignPtr): Option Bool =
 pub def kCGWindowListOptionOnScreenOnly(): Int = 0x01
 pub def kCGWindowListExcludeDesktopElements(): Int = 0x10
 
-pub extern "CGWindowListCopyWindowInfo" def c_CGWindowListCopyWindowInfo(option: Int, relativeToWindow: Int): Option Ptr
-pub extern "CGRectMakeWithDictionaryRepresentation" def c_CGRectMakeWithDictionaryRepresentation(dict: Ptr, outRect: ScopedPtr): Int
-pub extern "CGDisplayCreateUUIDFromDisplayID" def c_CGDisplayCreateUUIDFromDisplayID(displayId: Int): Option Ptr
-pub extern "CGMainDisplayID" def c_CGMainDisplayID(): Int
+extern "CGWindowListCopyWindowInfo" def c_raw_CGWindowListCopyWindowInfo(option: Int32, relativeToWindow: Int32): Option Ptr
+pub extern "CGRectMakeWithDictionaryRepresentation" def c_CGRectMakeWithDictionaryRepresentation(dict: Ptr, outRect: ScopedPtr): Bool
+extern "CGDisplayCreateUUIDFromDisplayID" def c_raw_CGDisplayCreateUUIDFromDisplayID(displayId: Int32): Option Ptr
+extern "CGMainDisplayID" def c_raw_CGMainDisplayID(): Int32
+
+pub def c_CGWindowListCopyWindowInfo(option: Int, relativeToWindow: Int): Option Ptr =
+    c_raw_CGWindowListCopyWindowInfo(intToI32(option), intToI32(relativeToWindow))
+
+pub def c_CGDisplayCreateUUIDFromDisplayID(displayId: Int): Option Ptr =
+    c_raw_CGDisplayCreateUUIDFromDisplayID(intToI32(displayId))
+
+pub def c_CGMainDisplayID(): Int =
+    i32ToInt(c_raw_CGMainDisplayID()) & 0xFFFF_FFFF
 
 // ---------------------------------------------------------------------------
 // ApplicationServices (Accessibility / AXUIElement / AXValue / AXObserver)
@@ -164,38 +179,89 @@ pub def kAXValueTypeCGPoint(): Int = 1
 pub def kAXValueTypeCGSize(): Int = 2
 pub def kAXValueTypeCGRect(): Int = 3
 
-pub extern "AXIsProcessTrusted" def c_AXIsProcessTrusted(): Int
-pub extern "AXIsProcessTrustedWithOptions" def c_AXIsProcessTrustedWithOptions(opts: Ptr): Int
-pub extern "AXUIElementCreateApplication" def c_AXUIElementCreateApplication(pid: Int): Ptr
+pub extern "AXIsProcessTrusted" def c_AXIsProcessTrusted(): Bool
+pub extern "AXIsProcessTrustedWithOptions" def c_AXIsProcessTrustedWithOptions(opts: Ptr): Bool
+extern "AXUIElementCreateApplication" def c_raw_AXUIElementCreateApplication(pid: Int32): Ptr
 pub extern "AXUIElementCreateSystemWide" def c_AXUIElementCreateSystemWide(): Ptr
-pub extern "AXUIElementSetMessagingTimeout" def c_AXUIElementSetMessagingTimeout(el: ScopedPtr, timeoutSec: Float32): Int
-pub extern "AXUIElementGetPid" def c_AXUIElementGetPid(el: ScopedPtr, outPid: ScopedPtr): Int
-pub extern "AXUIElementGetPid" def c_AXUIElementGetPidRaw(el: Ptr, outPid: ScopedPtr): Int
-pub extern "AXUIElementCopyAttributeValue" def c_AXUIElementCopyAttributeValue(el: ScopedPtr, attr: ScopedPtr, outVal: ScopedPtr): Int
-pub extern "AXUIElementCopyMultipleAttributeValues" def c_AXUIElementCopyMultipleAttributeValues(el: ScopedPtr, attrs: ScopedPtr, opts: Int, outValues: ScopedPtr): Int
-pub extern "AXUIElementSetAttributeValue" def c_AXUIElementSetAttributeValue(el: ScopedPtr, attr: ScopedPtr, val: Ptr): Int
-pub extern "AXUIElementSetAttributeValue" def c_AXUIElementSetAttributeValueScoped(el: ScopedPtr, attr: ScopedPtr, val: ScopedPtr): Int
-pub extern "AXUIElementIsAttributeSettable" def c_AXUIElementIsAttributeSettable(el: ScopedPtr, attr: ScopedPtr, outSettable: ScopedPtr): Int
-pub extern "AXUIElementPerformAction" def c_AXUIElementPerformAction(el: ScopedPtr, action: ScopedPtr): Int
-pub extern "_AXUIElementGetWindow" def c_AXUIElementGetWindow(el: ScopedPtr, outWid: ScopedPtr): Int
+extern "AXUIElementSetMessagingTimeout" def c_raw_AXUIElementSetMessagingTimeout(el: ScopedPtr, timeoutSec: Float32): Int32
+extern "AXUIElementGetPid" def c_raw_AXUIElementGetPid(el: ScopedPtr, outPid: ScopedPtr): Int32
+extern "AXUIElementGetPid" def c_raw_AXUIElementGetPidRaw(el: Ptr, outPid: ScopedPtr): Int32
+extern "AXUIElementCopyAttributeValue" def c_raw_AXUIElementCopyAttributeValue(el: ScopedPtr, attr: ScopedPtr, outVal: ScopedPtr): Int32
+extern "AXUIElementCopyMultipleAttributeValues" def c_raw_AXUIElementCopyMultipleAttributeValues(el: ScopedPtr, attrs: ScopedPtr, opts: Int32, outValues: ScopedPtr): Int32
+extern "AXUIElementSetAttributeValue" def c_raw_AXUIElementSetAttributeValue(el: ScopedPtr, attr: ScopedPtr, val: Ptr): Int32
+extern "AXUIElementSetAttributeValue" def c_raw_AXUIElementSetAttributeValueScoped(el: ScopedPtr, attr: ScopedPtr, val: ScopedPtr): Int32
+extern "AXUIElementIsAttributeSettable" def c_raw_AXUIElementIsAttributeSettable(el: ScopedPtr, attr: ScopedPtr, outSettable: ScopedPtr): Int32
+extern "AXUIElementPerformAction" def c_raw_AXUIElementPerformAction(el: ScopedPtr, action: ScopedPtr): Int32
+extern "_AXUIElementGetWindow" def c_raw_AXUIElementGetWindow(el: ScopedPtr, outWid: ScopedPtr): Int32
 pub extern "AXValueGetTypeID" def c_AXValueGetTypeID(): Int64
-pub extern "AXValueCreate" def c_AXValueCreate(valType: Int, valPtr: ScopedPtr): Option Ptr
-pub extern "AXValueGetValue" def c_AXValueGetValue(axVal: ScopedPtr, valType: Int, outPtr: ScopedPtr): Int
-pub extern "AXValueGetValue" def c_AXValueGetValueRaw(axVal: Ptr, valType: Int, outPtr: ScopedPtr): Int
-pub extern "AXObserverCreate" def c_AXObserverCreate(pid: Int, callback: Ptr, outObserver: ScopedPtr): Int
-pub extern "AXObserverAddNotification" def c_AXObserverAddNotification(obs: ScopedPtr, el: ScopedPtr, notif: ScopedPtr, refcon: Option Ptr): Int
-pub extern "AXObserverRemoveNotification" def c_AXObserverRemoveNotification(obs: ScopedPtr, el: ScopedPtr, notif: ScopedPtr): Int
+extern "AXValueCreate" def c_raw_AXValueCreate(valType: Int32, valPtr: ScopedPtr): Option Ptr
+extern "AXValueGetValue" def c_raw_AXValueGetValue(axVal: ScopedPtr, valType: Int32, outPtr: ScopedPtr): Bool
+extern "AXValueGetValue" def c_raw_AXValueGetValueRaw(axVal: Ptr, valType: Int32, outPtr: ScopedPtr): Bool
+extern "AXObserverCreate" def c_raw_AXObserverCreate(pid: Int32, callback: Ptr, outObserver: ScopedPtr): Int32
+extern "AXObserverAddNotification" def c_raw_AXObserverAddNotification(obs: ScopedPtr, el: ScopedPtr, notif: ScopedPtr, refcon: Option Ptr): Int32
+extern "AXObserverRemoveNotification" def c_raw_AXObserverRemoveNotification(obs: ScopedPtr, el: ScopedPtr, notif: ScopedPtr): Int32
 pub extern "AXObserverGetRunLoopSource" def c_AXObserverGetRunLoopSource(obs: ScopedPtr): Option Ptr
 
-pub def axIsProcessTrusted(): Bool = c_AXIsProcessTrusted() != 0
+pub def c_AXUIElementCreateApplication(pid: Int): Ptr =
+    c_raw_AXUIElementCreateApplication(intToI32(pid))
+
+pub def c_AXUIElementSetMessagingTimeout(el: ScopedPtr, timeoutSec: Float32): Int =
+    i32ToInt(c_raw_AXUIElementSetMessagingTimeout(el, timeoutSec))
+
+pub def c_AXUIElementGetPid(el: ScopedPtr, outPid: ScopedPtr): Int =
+    i32ToInt(c_raw_AXUIElementGetPid(el, outPid))
+
+pub def c_AXUIElementGetPidRaw(el: Ptr, outPid: ScopedPtr): Int =
+    i32ToInt(c_raw_AXUIElementGetPidRaw(el, outPid))
+
+pub def c_AXUIElementCopyAttributeValue(el: ScopedPtr, attr: ScopedPtr, outVal: ScopedPtr): Int =
+    i32ToInt(c_raw_AXUIElementCopyAttributeValue(el, attr, outVal))
+
+pub def c_AXUIElementCopyMultipleAttributeValues(el: ScopedPtr, attrs: ScopedPtr, opts: Int, outValues: ScopedPtr): Int =
+    i32ToInt(c_raw_AXUIElementCopyMultipleAttributeValues(el, attrs, intToI32(opts), outValues))
+
+pub def c_AXUIElementSetAttributeValue(el: ScopedPtr, attr: ScopedPtr, val: Ptr): Int =
+    i32ToInt(c_raw_AXUIElementSetAttributeValue(el, attr, val))
+
+pub def c_AXUIElementSetAttributeValueScoped(el: ScopedPtr, attr: ScopedPtr, val: ScopedPtr): Int =
+    i32ToInt(c_raw_AXUIElementSetAttributeValueScoped(el, attr, val))
+
+pub def c_AXUIElementIsAttributeSettable(el: ScopedPtr, attr: ScopedPtr, outSettable: ScopedPtr): Int =
+    i32ToInt(c_raw_AXUIElementIsAttributeSettable(el, attr, outSettable))
+
+pub def c_AXUIElementPerformAction(el: ScopedPtr, action: ScopedPtr): Int =
+    i32ToInt(c_raw_AXUIElementPerformAction(el, action))
+
+pub def c_AXUIElementGetWindow(el: ScopedPtr, outWid: ScopedPtr): Int =
+    i32ToInt(c_raw_AXUIElementGetWindow(el, outWid))
+
+pub def c_AXValueCreate(valType: Int, valPtr: ScopedPtr): Option Ptr =
+    c_raw_AXValueCreate(intToI32(valType), valPtr)
+
+pub def c_AXValueGetValue(axVal: ScopedPtr, valType: Int, outPtr: ScopedPtr): Bool =
+    c_raw_AXValueGetValue(axVal, intToI32(valType), outPtr)
+
+pub def c_AXValueGetValueRaw(axVal: Ptr, valType: Int, outPtr: ScopedPtr): Bool =
+    c_raw_AXValueGetValueRaw(axVal, intToI32(valType), outPtr)
+
+pub def c_AXObserverCreate(pid: Int, callback: Ptr, outObserver: ScopedPtr): Int =
+    i32ToInt(c_raw_AXObserverCreate(intToI32(pid), callback, outObserver))
+
+pub def c_AXObserverAddNotification(obs: ScopedPtr, el: ScopedPtr, notif: ScopedPtr, refcon: Option Ptr): Int =
+    i32ToInt(c_raw_AXObserverAddNotification(obs, el, notif, refcon))
+
+pub def c_AXObserverRemoveNotification(obs: ScopedPtr, el: ScopedPtr, notif: ScopedPtr): Int =
+    i32ToInt(c_raw_AXObserverRemoveNotification(obs, el, notif))
+
+pub def axIsProcessTrusted(): Bool = c_AXIsProcessTrusted()
 
 pub def axIsProcessTrustedWithPrompt(prompt: Bool): Bool =
     match (resolveGlobalPtr("kAXTrustedCheckOptionPrompt"), if (prompt) cfBooleanTrue() else cfBooleanFalse()) {
         (Some(key), Some(val)) -> {
             let nd = msgSend2Ptr(objcClass("NSDictionary"), objcSel("dictionaryWithObject:forKey:"), val, key);
-            c_AXIsProcessTrustedWithOptions(nd) != 0
+            c_AXIsProcessTrustedWithOptions(nd)
         },
-        _ -> c_AXIsProcessTrusted() != 0,
+        _ -> c_AXIsProcessTrusted(),
     }
 
 pub def axCreateApplication(pid: Int): ForeignPtr = {
@@ -225,16 +291,34 @@ pub def carbonOptionKey(): Int = 0x0800
 pub def carbonControlKey(): Int = 0x1000
 
 pub extern "GetApplicationEventTarget" def c_GetApplicationEventTarget(): Ptr
-pub extern "InstallEventHandler" def c_InstallEventHandler(
+extern "InstallEventHandler" def c_raw_InstallEventHandler(
+    target: Ptr, handler: Ptr, numTypes: Int64, listPtr: ScopedPtr, userData: Option Ptr, outRef: ScopedPtr
+): Int32
+extern "RegisterEventHotKey" def c_raw_RegisterEventHotKey(
+    hotKeyCode: Int32, hotKeyMods: Int32, hotKeyId: EventHotKeyID, target: Ptr, options: Int32, outRef: ScopedPtr
+): Int32
+extern "UnregisterEventHotKey" def c_raw_UnregisterEventHotKey(ref: Ptr): Int32
+extern "GetEventParameter" def c_raw_GetEventParameter(
+    event: Ptr, name: Int32, desiredType: Int32, outActualType: Option Ptr, bufSize: Int64, outActualSize: Option Ptr, outData: ScopedPtr
+): Int32
+
+pub def c_InstallEventHandler(
     target: Ptr, handler: Ptr, numTypes: Int, listPtr: ScopedPtr, userData: Option Ptr, outRef: ScopedPtr
-): Int
-pub extern "RegisterEventHotKey" def c_RegisterEventHotKey(
+): Int =
+    i32ToInt(c_raw_InstallEventHandler(target, handler, numTypes, listPtr, userData, outRef))
+
+pub def c_RegisterEventHotKey(
     hotKeyCode: Int, hotKeyMods: Int, hotKeyId: EventHotKeyID, target: Ptr, options: Int, outRef: ScopedPtr
-): Int
-pub extern "UnregisterEventHotKey" def c_UnregisterEventHotKey(ref: Ptr): Int
-pub extern "GetEventParameter" def c_GetEventParameter(
+): Int =
+    i32ToInt(c_raw_RegisterEventHotKey(intToI32(hotKeyCode), intToI32(hotKeyMods), hotKeyId, target, intToI32(options), outRef))
+
+pub def c_UnregisterEventHotKey(ref: Ptr): Int =
+    i32ToInt(c_raw_UnregisterEventHotKey(ref))
+
+pub def c_GetEventParameter(
     event: Ptr, name: Int, desiredType: Int, outActualType: Option Ptr, bufSize: Int, outActualSize: Option Ptr, outData: ScopedPtr
-): Int
+): Int =
+    i32ToInt(c_raw_GetEventParameter(event, intToI32(name), intToI32(desiredType), outActualType, bufSize, outActualSize, outData))
 
 // ---------------------------------------------------------------------------
 // libdispatch (GCD) & POSIX
@@ -261,11 +345,33 @@ pub def kLockNb(): Int = 0x04
 pub def kSigInt(): Int = 2
 pub def kSigTerm(): Int = 15
 
-pub extern "open" def c_posix_open(path: String, oflag: Int, mode: Int): Int
-pub extern "flock" def c_posix_flock(fd: Int, operation: Int): Int
-pub extern "close" def c_posix_close(fd: Int): Int
-pub extern "getpid" def c_posix_getpid(): Int
-pub extern "signal" def c_posix_signal(sig: Int, handler: Option Ptr): Option Ptr
+extern "open" def c_raw_posix_open(path: String, oflag: Int32, mode: Int32): Int32
+extern "fchmod" def c_raw_posix_fchmod(fd: Int32, mode: Int32): Int32
+extern "flock" def c_raw_posix_flock(fd: Int32, operation: Int32): Int32
+extern "close" def c_raw_posix_close(fd: Int32): Int32
+extern "getpid" def c_raw_posix_getpid(): Int32
+extern "signal" def c_raw_posix_signal(sig: Int32, handler: Option Ptr): Option Ptr
+
+pub def c_posix_open(path: String, oflag: Int, mode: Int): Int = {
+    let fd = i32ToInt(c_raw_posix_open(path, intToI32(oflag), intToI32(mode)));
+    if (fd >= 0 && (oflag & kOCreate()) != 0) {
+        let _ = c_raw_posix_fchmod(intToI32(fd), intToI32(mode));
+        ()
+    } else ();
+    fd
+}
+
+pub def c_posix_flock(fd: Int, operation: Int): Int =
+    i32ToInt(c_raw_posix_flock(intToI32(fd), intToI32(operation)))
+
+pub def c_posix_close(fd: Int): Int =
+    i32ToInt(c_raw_posix_close(intToI32(fd)))
+
+pub def c_posix_getpid(): Int =
+    i32ToInt(c_raw_posix_getpid())
+
+pub def c_posix_signal(sig: Int, handler: Option Ptr): Option Ptr =
+    c_raw_posix_signal(intToI32(sig), handler)
 
 pub def sigIgnPtr(): Option Ptr = ptrFromInt(1)
 

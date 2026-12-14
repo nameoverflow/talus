@@ -642,6 +642,7 @@ def ensureHoverTrackerClass(): Ptr =
         None -> {
             match objcAllocateClass("NSObject", "TalusHoverTracker") {
                 Some(cls) -> {
+                    let _ = objcAddMethod(cls, "mouseEntered:", fnPtrRaw(fnPtrTyped(hoverMouseMoved)), "v@:@");
                     let _ = objcAddMethod(cls, "mouseMoved:", fnPtrRaw(fnPtrTyped(hoverMouseMoved)), "v@:@");
                     let _ = objcAddMethod(cls, "mouseExited:", fnPtrRaw(fnPtrTyped(hoverMouseExited)), "v@:@");
                     objcRegisterClass(cls)
