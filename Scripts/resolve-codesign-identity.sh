@@ -1,6 +1,27 @@
 #!/bin/sh
 set -eu
 
+if [ "${1:-}" = "--flags" ]; then
+    id="${2:-}"
+    case "$id" in
+        ""|"-")
+            exit 0
+            ;;
+        "Developer ID Application"*|*"Developer ID Application:"*)
+            printf '%s\n' "--options runtime --timestamp"
+            exit 0
+            ;;
+    esac
+    IDENTITIES="$(security find-identity -v -p codesigning 2>/dev/null || true)"
+    if printf '%s\n' "$IDENTITIES" | awk -v target="$id" '
+        toupper($2) == toupper(target) && index($0, "\"Developer ID Application:") > 0 { found = 1 }
+        END { exit(found ? 0 : 1) }
+    '; then
+        printf '%s\n' "--options runtime --timestamp"
+    fi
+    exit 0
+fi
+
 MODE="${1:-auto}"
 LOCAL_CERT_NAME="${2:-Talus Local Code Signing}"
 

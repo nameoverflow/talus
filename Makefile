@@ -42,13 +42,11 @@ app: build/Talus.app deployment-test
 build/Talus.app: Makefile $(SDR_SOURCES) Resources/Info.plist build/Talus.icns
 	mkdir -p build
 	$(SIDRA) build --target macos-app -o $@
-	@if [ "$(CODESIGN_IDENTITY)" != "auto" ]; then \
-	  echo "Signing $@ with explicit identity: $(CODESIGN_IDENTITY)"; \
-	  codesign --force --sign "$(CODESIGN_IDENTITY)" "$@"; \
-	elif [ ! -f sidra.local.toml ]; then \
+	@if [ "$(CODESIGN_IDENTITY)" != "auto" ] || [ ! -f sidra.local.toml ]; then \
 	  id="$$(sh Scripts/resolve-codesign-identity.sh "$(CODESIGN_IDENTITY)" "$(CERT_NAME)")"; \
-	  echo "Signing $@ with identity: $$id"; \
-	  codesign --force --sign "$$id" "$@"; \
+	  flags="$$(sh Scripts/resolve-codesign-identity.sh --flags "$$id")"; \
+	  echo "Signing $@ with identity: $$id$${flags:+ ($$flags)}"; \
+	  codesign --force $$flags --sign "$$id" "$@"; \
 	fi
 
 deployment-test: build/Talus.app
@@ -79,8 +77,9 @@ dist: build/Talus.app deployment-test
 	mkdir -p build/dist
 	cp -R build/Talus.app build/dist/Talus.app
 	@id="$$(sh Scripts/resolve-codesign-identity.sh dist "$(CERT_NAME)")"; \
-	echo "Signing distributable build/dist/Talus.app with identity: $$id"; \
-	codesign --force --sign "$$id" build/dist/Talus.app
+	flags="$$(sh Scripts/resolve-codesign-identity.sh --flags "$$id")"; \
+	echo "Signing distributable build/dist/Talus.app with identity: $$id$${flags:+ ($$flags)}"; \
+	codesign --force $$flags --sign "$$id" build/dist/Talus.app
 	ditto -c -k --keepParent build/dist/Talus.app build/Talus-macos.zip
 	@echo "Built distributable archive: build/Talus-macos.zip"
 
