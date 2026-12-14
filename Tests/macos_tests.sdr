@@ -6,9 +6,10 @@ use std.list.{listLen, listRev}
 use std.str.intToStr
 use std.sync.{Chan, chanUnbounded, chanRecv, chanTryRecv, mvarPut}
 use std.task.{sleepMs}
+use sys.ffi.{withStack, withForeign, writeI64Le, writeF64Le, readF64Le}
 use sys.io.eprintLn
 use sys.proc.exit
-use objc.{withAutoreleasePool}
+use objc.{withAutoreleasePool, withId}
 
 use util.{floatNear, listNthOpt, listEqualsBy}
 use layout.{Rect, rectNew}
@@ -16,7 +17,15 @@ use config.{Configuration, defaultConfig}
 use status_markup.{
     SpaceEntry, StatusValues, templateStatusParts, statusWorkspaceIndex
 }
-use macos.ffi.{kAXErrorSuccess, kAXErrorCannotComplete}
+use macos.ffi.{
+    kAXErrorSuccess, kAXErrorCannotComplete, kAXValueTypeCGPoint,
+    kTalusHotkeySignature, carbonCmdKey, carbonOptionKey, carbonControlKey, carbonShiftKey,
+    eventHotKeyID, readPtrAt, cgPoint,
+    c_GetApplicationEventTarget, c_RegisterEventHotKey, c_UnregisterEventHotKey,
+    c_AXUIElementCopyAttributeValue, c_AXValueCreate, c_AXValueGetValue,
+    c_CFEqual, c_posix_getpid, c_CGMainDisplayID,
+    axCreateApplication, cfAdoptOpt, cfStr
+}
 use macos.ax_io.{
     AnimationAccess, withAnimationGuard,
     FrameAccess, axSetFrameWithAccess, matchesFrame
@@ -413,7 +422,75 @@ def testStatusRender(): Result Void String = withAutoreleasePool(() -> {
     }
 })
 
+def testMacosCAbiAndCarbonHotkeys(): Result Void String = withAutoreleasePool(() -> {
+    // 1. Carbon RegisterEventHotKey + UnregisterEventHotKey verifies 8-byte EventHotKeyID C ABI (x2 packing)
+    //    and exact 32-bit OSStatus return handling. Use F19 (0x50) + all 4 modifiers to avoid conflicts.
+    let mods = carbonControlKey() | carbonOptionKey() | carbonCmdKey() | carbonShiftKey();
+    let hkid = eventHotKeyID(kTalusHotkeySignature(), 0x50);
+    let regRes = withStack(8, (outBuf) -> {
+        writeI64Le(outBuf, 0, 0);
+        let st = c_RegisterEventHotKey(0x50, mods, hkid, c_GetApplicationEventTarget(), 0, outBuf);
+        (st, readPtrAt(outBuf, 0))
+    });
+    match regRes {
+        (st, Some(hkRef)) -> {
+            assertTrue("RegisterEventHotKey returned noErr (got " + intToStr(st) + ")", st == 0)?;
+            let ust = c_UnregisterEventHotKey(hkRef);
+            assertTrue("UnregisterEventHotKey returned noErr (got " + intToStr(ust) + ")", ust == 0)
+        },
+        (st, None) -> Err("RegisterEventHotKey failed (status=" + intToStr(st) + ", outRef=NULL)"),
+    }?;
+
+    // 2. Signed 32-bit AXError must sign-extend to negative 64-bit Int (not 0x00000000FFFFxxxx)
+    let bogusApp = axCreateApplication(0);
+    let bogusAttr = cfStr("TalusNonexistentAttribute");
+    let axErr = withForeign(bogusApp, (ap) ->
+        withId(bogusAttr, (attrP) ->
+            withStack(8, (outBuf) -> {
+                writeI64Le(outBuf, 0, 0);
+                c_AXUIElementCopyAttributeValue(ap, attrP, outBuf)
+            })
+        )
+    );
+    assertTrue("AXError sign-extends to negative Int (got " + intToStr(axErr) + ")", axErr < 0 && axErr >= -25300)?;
+
+    // 3. 1-byte C Boolean returns (CFEqual & AXValueGetValue)
+    let s1 = cfStr("talus-abi");
+    let s2 = cfStr("talus-abi");
+    let s3 = cfStr("talus-other");
+    let eqSame = withId(s1, (p1) -> withId(s2, (p2) -> c_CFEqual(p1, p2)));
+    let eqDiff = withId(s1, (p1) -> withId(s3, (p3) -> c_CFEqual(p1, p3)));
+    assertTrue("CFEqual returns true for equal strings and false for unequal", eqSame && !eqDiff)?;
+
+    let axValOpt = withStack(16, (ptBuf) -> {
+        writeF64Le(ptBuf, 0, 123.5);
+        writeF64Le(ptBuf, 8, 456.25);
+        cfAdoptOpt(c_AXValueCreate(kAXValueTypeCGPoint(), ptBuf))
+    });
+    match axValOpt {
+        None -> Err("AXValueCreate(CGPoint) returned NULL"),
+        Some(vfp) -> {
+            let (ok, rx, ry) = withForeign(vfp, (vp) ->
+                withStack(16, (outBuf) -> {
+                    writeF64Le(outBuf, 0, 0.0);
+                    writeF64Le(outBuf, 8, 0.0);
+                    let okV = c_AXValueGetValue(vp, kAXValueTypeCGPoint(), outBuf);
+                    (okV, readF64Le(outBuf, 0), readF64Le(outBuf, 8))
+                })
+            );
+            assertTrue("AXValueGetValue round-trip CGPoint", ok && floatNear(rx, 123.5, 0.001) && floatNear(ry, 456.25, 0.001))
+        },
+    }?;
+
+    // 4. 32-bit POSIX getpid & CoreGraphics CGMainDisplayID
+    assertTrue("posix getpid > 0", c_posix_getpid() > 0)?;
+    assertTrue("CGMainDisplayID >= 0", c_CGMainDisplayID() >= 0)?;
+    Ok(())
+})
+
 def runAll(): Result Void String = {
+    testMacosCAbiAndCarbonHotkeys()?;
+    printLn("  [PASS] macOS C ABI (32-bit structs/AXError/Boolean) & Carbon RegisterEventHotKey");
     testAxIO()?;
     printLn("  [PASS] AX geometry I/O, animation guard & read-back settle");
     testSpacesParser()?;
