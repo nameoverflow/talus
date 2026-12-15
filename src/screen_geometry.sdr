@@ -5,7 +5,7 @@ use std.option.{Option, Some, None}
 use std.list.{listFilter, listAny}
 use std.math.{abs}
 use layout.{Rect, rectMinX, rectMinY, rectMaxX, rectMaxY, rectIntersects}
-use util.{maxFloat}
+use util.{minFloat, maxFloat}
 
 /// Convert Cocoa's bottom-left global coordinates into Accessibility's
 /// top-left coordinates. The primary screen's top edge is the AX origin.
@@ -17,16 +17,12 @@ pub def accessibilityFrame(visible: Rect, primaryTop: Float): Rect =
         h: visible.h,
     }
 
-/// Computes an off-screen corner origin in Accessibility coordinates that leaves
-/// 1 pixel of the window inside `screen` without spilling onto adjacent displays.
-pub def parkedWindowOrigin(
-    windowW: Float,
-    windowH: Float,
+def parkedOriginOnScreen(
+    w: Float,
+    h: Float,
     screen: Rect,
     allScreens: List Rect
-): (Float, Float) = {
-    let w = maxFloat(windowW, 1.0);
-    let h = maxFloat(windowH, 1.0);
+): Option (Float, Float) = {
     let others = listFilter(allScreens, (s) -> s != screen);
 
     let c0Origin = (rectMaxX(screen) - 1.0, rectMaxY(screen) - 1.0);
@@ -41,17 +37,80 @@ pub def parkedWindowOrigin(
     let c3Origin = (rectMinX(screen) - w + 1.0, rectMinY(screen) + 36.0);
     let c3Spill = Rect { x: rectMinX(screen) - w, y: rectMinY(screen), w: w, h: h + 36.0 };
 
-    if (!listAny(others, (o) -> rectIntersects(o, c0Spill))) c0Origin
-    else if (!listAny(others, (o) -> rectIntersects(o, c1Spill))) c1Origin
-    else if (!listAny(others, (o) -> rectIntersects(o, c2Spill))) c2Origin
-    else if (!listAny(others, (o) -> rectIntersects(o, c3Spill))) c3Origin
-    else c0Origin
+    if (!listAny(others, (o) -> rectIntersects(o, c0Spill))) Some(c0Origin)
+    else if (!listAny(others, (o) -> rectIntersects(o, c1Spill))) Some(c1Origin)
+    else if (!listAny(others, (o) -> rectIntersects(o, c2Spill))) Some(c2Origin)
+    else if (!listAny(others, (o) -> rectIntersects(o, c3Spill))) Some(c3Origin)
+    else None
+}
+
+/// Computes an off-screen corner origin in Accessibility coordinates that leaves
+/// 1 pixel of the window inside a display without spilling onto ANY display in
+/// `allScreens`. Prefers `screen` first, then falls back to outer edges of other
+/// displays (e.g. when `screen` is sandwiched between two monitors).
+pub def parkedWindowOrigin(
+    windowW: Float,
+    windowH: Float,
+    screen: Rect,
+    allScreens: List Rect
+): (Float, Float) = {
+    let w = maxFloat(windowW, 1.0);
+    let h = maxFloat(windowH, 1.0);
+    match parkedOriginOnScreen(w, h, screen, allScreens) {
+        Some(orig) -> orig,
+        None -> {
+            let cur = cell allScreens;
+            let found: Cell (Option (Float, Float)) = cell None;
+            while (match @cur { Nil -> false, _ -> match @found { None -> true, Some(_) -> false } }) {
+                match @cur {
+                    Cons(s, r) -> {
+                        if (s != screen) {
+                            match parkedOriginOnScreen(w, h, s, allScreens) {
+                                Some(orig) -> found <- Some(orig),
+                                None -> (),
+                            }
+                        } else ();
+                        cur <- r
+                    },
+                    Nil -> (),
+                }
+            };
+            match @found {
+                Some(orig) -> orig,
+                None -> (rectMaxX(screen) - 1.0, rectMaxY(screen) - 1.0),
+            }
+        },
+    }
 }
 
 /// Returns true when `frame` is parked at the 1px horizontal outer edge of `screen`.
 pub def isParkedWindowFrame(frame: Rect, screen: Rect): Bool =
     if (!rectIntersects(screen, frame)) false
     else rectMinX(frame) >= rectMaxX(screen) - 3.0 || rectMaxX(frame) <= rectMinX(screen) + 3.0
+
+/// Multi-monitor-safe parked check: returns true iff `frame` touches at least one
+/// screen and has at most 3pt horizontal overlap with EVERY screen in `allScreens`
+/// (preventing windows straddling adjacent monitor boundaries from being misclassified
+/// as parked, and catching stale parked windows that now spill onto a newly attached monitor).
+pub def isParkedWindowFrameAcrossScreens(frame: Rect, allScreens: List Rect): Bool = {
+    let intersectsAny = cell false;
+    let hasVisibleBody = cell false;
+    let cur = cell allScreens;
+    while (match @cur { Nil -> false, _ -> !@hasVisibleBody }) {
+        match @cur {
+            Cons(s, r) -> {
+                if (rectIntersects(s, frame)) {
+                    intersectsAny <- true;
+                    let overlapW = minFloat(rectMaxX(s), rectMaxX(frame)) - maxFloat(rectMinX(s), rectMinX(frame));
+                    if (overlapW > 3.0) hasVisibleBody <- true else ()
+                } else ();
+                cur <- r
+            },
+            Nil -> (),
+        }
+    };
+    @intersectsAny && !@hasVisibleBody
+}
 
 pub data VisibleWindowCandidate {
     pid: Int,

@@ -52,6 +52,10 @@ pub data PersistedWorkspaceSession {
     floatingWindowIds: List Int,
     /// Sorted list of `(widStr, PersistedWindowRect)` pairs.
     savedFramesByWindowId: List (String, PersistedWindowRect),
+    /// Sorted list of `(screenIdStr, wsIndex)` pairs for multi-monitor restore.
+    screenWorkspaces: List (String, Int),
+    /// Last focused physical display ID (if any).
+    focusedScreenId: Option Int,
 }
 
 pub instance Eq PersistedWorkspaceSession {
@@ -66,6 +70,10 @@ pub instance Eq PersistedWorkspaceSession {
         && listEqualsBy(a.savedFramesByWindowId, b.savedFramesByWindowId, (p1, p2) -> {
             let (k1, v1) = p1; let (k2, v2) = p2; k1 == k2 && v1 == v2
         })
+        && listEqualsBy(a.screenWorkspaces, b.screenWorkspaces, (p1, p2) -> {
+            let (k1, v1) = p1; let (k2, v2) = p2; k1 == k2 && v1 == v2
+        })
+        && optEqBy(a.focusedScreenId, b.focusedScreenId, (x, y) -> x == y)
 }
 
 pub def emptyPersistedSession(): PersistedWorkspaceSession =
@@ -76,6 +84,8 @@ pub def emptyPersistedSession(): PersistedWorkspaceSession =
         focusedWindowIdByWorkspace: Nil,
         floatingWindowIds: Nil,
         savedFramesByWindowId: Nil,
+        screenWorkspaces: Nil,
+        focusedScreenId: None,
     }
 
 pub def defaultSessionFilePath(): Option String =
@@ -84,13 +94,15 @@ pub def defaultSessionFilePath(): Option String =
         _ -> None,
     }
 
-pub def buildPersistedSession(
+pub def buildPersistedSessionWithScreens(
     activeWorkspace: Int,
     layouts: List WorkspaceLayoutState,
     workspaceWindowIds: List (List Int),
     focusedByWs: List (Int, Int),
     floatingIds: List Int,
-    savedFrames: List (Int, PersistedWindowRect)
+    savedFrames: List (Int, PersistedWindowRect),
+    screenWorkspaces: List (Int, Int),
+    focusedScreenId: Option Int
 ): PersistedWorkspaceSession = {
     let focusSorted = listSortBy(
         listMap(focusedByWs, (p) -> { let (ws, wid) = p; (intToStr(ws), wid) }),
@@ -104,6 +116,10 @@ pub def buildPersistedSession(
         listMap(savedFrames, (p) -> { let (wid, r) = p; (intToStr(wid), r) }),
         (a, b) -> { let (ka, _) = a; let (kb, _) = b; strLessEq(ka, kb) }
     );
+    let swSorted = listSortBy(
+        listMap(screenWorkspaces, (p) -> { let (sid, ws) = p; (intToStr(sid), ws) }),
+        (a, b) -> { let (ka, _) = a; let (kb, _) = b; strLessEq(ka, kb) }
+    );
     PersistedWorkspaceSession {
         activeWorkspace: activeWorkspace,
         layouts: layouts,
@@ -111,7 +127,37 @@ pub def buildPersistedSession(
         focusedWindowIdByWorkspace: focusSorted,
         floatingWindowIds: floatSorted,
         savedFramesByWindowId: framesSorted,
+        screenWorkspaces: swSorted,
+        focusedScreenId: focusedScreenId,
     }
+}
+
+pub def buildPersistedSession(
+    activeWorkspace: Int,
+    layouts: List WorkspaceLayoutState,
+    workspaceWindowIds: List (List Int),
+    focusedByWs: List (Int, Int),
+    floatingIds: List Int,
+    savedFrames: List (Int, PersistedWindowRect)
+): PersistedWorkspaceSession =
+    buildPersistedSessionWithScreens(activeWorkspace, layouts, workspaceWindowIds, focusedByWs, floatingIds, savedFrames, Nil, None)
+
+pub def sessionScreenWorkspaces(s: PersistedWorkspaceSession): List (Int, Int) = {
+    let outRev: Cell (List (Int, Int)) = cell Nil;
+    let cur = cell s.screenWorkspaces;
+    while (match @cur { Nil -> false, _ -> true }) {
+        match @cur {
+            Cons((k, ws), r) -> {
+                match parseInt(k) {
+                    Ok(sid) -> outRev <- Cons((sid, ws), @outRev),
+                    Err(_) -> (),
+                };
+                cur <- r
+            },
+            Nil -> (),
+        }
+    };
+    listRev(@outRev)
 }
 
 pub def sessionFocusedByWs(s: PersistedWorkspaceSession): List (Int, Int) = {
@@ -199,14 +245,26 @@ pub def persistedSessionToJson(s: PersistedWorkspaceSession): String = {
             ("height", VFloat(r.height)),
         ]))
     }));
-    jsonStringify(VObj([
-        ("activeWorkspace", VInt(intToI64(s.activeWorkspace))),
+    let baseFields: List (String, Value) = [
+        ("activeWorkspace", VInt(s.activeWorkspace)),
         ("layouts", layoutsVal),
         ("workspaceWindowIDs", wsIdsVal),
         ("focusedWindowIDByWorkspace", focusVal),
         ("floatingWindowIDs", floatVal),
         ("savedFramesByWindowID", framesVal),
-    ]))
+    ];
+    let withScreens = match s.screenWorkspaces {
+        Nil -> baseFields,
+        sw -> {
+            let swVal = VObj(listMap(sw, (p) -> { let (k, ws) = p; (k, VInt(ws)) }));
+            listAppend(baseFields, [("screenWorkspaces", swVal)])
+        },
+    };
+    let finalFields = match s.focusedScreenId {
+        Some(sid) -> listAppend(withScreens, [("focusedScreenID", VInt(sid))]),
+        None -> withScreens,
+    };
+    jsonStringify(VObj(finalFields))
 }
 
 pub def persistedSessionFromJson(raw: String): Option PersistedWorkspaceSession =
@@ -317,6 +375,27 @@ pub def persistedSessionFromJson(raw: String): Option PersistedWorkspaceSession 
                 },
                 _ -> Nil,
             };
+            let screenWs = match findObjField(fs, "screenWorkspaces") {
+                Some(VObj(swfs)) -> {
+                    let rev: Cell (List (String, Int)) = cell Nil;
+                    let cur = cell swfs;
+                    while (match @cur { Nil -> false, _ -> true }) {
+                        match @cur {
+                            Cons((k, v), r) -> {
+                                match valAsInt(v) { Some(n) -> rev <- Cons((k, n), @rev), None -> () };
+                                cur <- r
+                            },
+                            Nil -> (),
+                        }
+                    };
+                    listSortBy(listRev(@rev), (a, b) -> { let (ka, _) = a; let (kb, _) = b; strLessEq(ka, kb) })
+                },
+                _ -> Nil,
+            };
+            let focusedScr = match findObjField(fs, "focusedScreenID") {
+                Some(v) -> valAsInt(v),
+                None -> None,
+            };
             Some(PersistedWorkspaceSession {
                 activeWorkspace: activeWs,
                 layouts: layouts,
@@ -324,6 +403,8 @@ pub def persistedSessionFromJson(raw: String): Option PersistedWorkspaceSession 
                 focusedWindowIdByWorkspace: focused,
                 floatingWindowIds: floating,
                 savedFramesByWindowId: frames,
+                screenWorkspaces: screenWs,
+                focusedScreenId: focusedScr,
             })
         },
         _ -> None,
@@ -346,9 +427,45 @@ pub def savePersistedSessionToPath(s: PersistedWorkspaceSession, path: String): 
 
 // ---- VirtualWorkspaceEngine (generic over `id: Int64` or `id: a`) ----
 
+pub data SwitchOutcome {
+    SwitchNoOp,
+    SwitchFocusScreen {
+        targetScreenId: Int,
+        targetWorkspace: Int,
+    },
+    SwitchReplaced {
+        targetScreenId: Int,
+        oldWorkspace: Int,
+        newWorkspace: Int,
+    },
+    SwitchSwapped {
+        screenA: Int,
+        screenB: Int,
+        workspaceA: Int,
+        workspaceB: Int,
+    },
+}
+
+pub data ExternalFocusOutcome {
+    ExtFocusIgnored,
+    ExtFocusVisibleScreen {
+        screenId: Int,
+        workspace: Int,
+        screenChanged: Bool,
+    },
+    ExtFocusBroughtHidden {
+        screenId: Int,
+        workspace: Int,
+    },
+}
+
 pub data VirtualWorkspaceEngine a {
     count: Cell Int,
     active: Cell Int,
+    /// Ordered bijection `(screenId, wsIndex)` for currently visible workspaces.
+    screenWorkspaces: Cell (List (Int, Int)),
+    /// Currently focused physical screen ID (always in `screenWorkspaces` when non-empty).
+    focusedScreenId: Cell (Option Int),
     stacks: Cell (List (List a)),
     focusedByWs: Cell (List (Int, a)),
     layouts: Cell (List WorkspaceLayoutState),
@@ -357,26 +474,28 @@ pub data VirtualWorkspaceEngine a {
 }
 
 def repeatItem(n: Int, val: a): List a = {
-    let out: Cell (List a) = cellNew(Nil);
-    let i = cellNew(0);
-    while (cellGet(i) < n) {
-        cellSet(out, Cons(val, cellGet(out)));
-        cellSet(i, cellGet(i) + 1)
+    let out: Cell (List a) = cell Nil;
+    let i = cell 0;
+    while (@i < n) {
+        out <- Cons(val, @out);
+        i <- @i + 1
     };
-    cellGet(out)
+    @out
 }
 
 pub def vwNew(count: Int, defaultRatio: Float, defaultMasters: Int): VirtualWorkspaceEngine a = {
     let clamped = clampInt(count, 1, 9);
     let initLayout = WorkspaceLayoutState { layoutMode: 0, ratio: defaultRatio, masters: defaultMasters };
     VirtualWorkspaceEngine {
-        count: cellNew(clamped),
-        active: cellNew(0),
-        stacks: cellNew(repeatItem(clamped, Nil)),
-        focusedByWs: cellNew(Nil),
-        layouts: cellNew(repeatItem(clamped, initLayout)),
-        defaultRatio: cellNew(defaultRatio),
-        defaultMasters: cellNew(defaultMasters),
+        count: cell clamped,
+        active: cell 0,
+        screenWorkspaces: cell Nil,
+        focusedScreenId: cell None,
+        stacks: cell repeatItem(clamped, Nil),
+        focusedByWs: cell Nil,
+        layouts: cell repeatItem(clamped, initLayout),
+        defaultRatio: cell defaultRatio,
+        defaultMasters: cell defaultMasters,
     }
 }
 
@@ -401,54 +520,324 @@ def wsFocusSet(xs: List (Int, a), ws: Int, val: a): List (Int, a) =
 def wsFocusRemove(xs: List (Int, a), ws: Int): List (Int, a) =
     listFilter(xs, (p) -> { let (k, _) = p; k != ws })
 
-pub def vwCount(e: VirtualWorkspaceEngine a): Int = cellGet(e.count)
-pub def vwActive(e: VirtualWorkspaceEngine a): Int = cellGet(e.active)
-pub def vwStacks(e: VirtualWorkspaceEngine a): List (List a) = cellGet(e.stacks)
-pub def vwLayouts(e: VirtualWorkspaceEngine a): List WorkspaceLayoutState = cellGet(e.layouts)
+pub def vwCount(e: VirtualWorkspaceEngine a): Int = @e.count
+pub def vwActive(e: VirtualWorkspaceEngine a): Int = @e.active
+pub def vwStacks(e: VirtualWorkspaceEngine a): List (List a) = @e.stacks
+pub def vwLayouts(e: VirtualWorkspaceEngine a): List WorkspaceLayoutState = @e.layouts
+pub def vwScreenWorkspaces(e: VirtualWorkspaceEngine a): List (Int, Int) = @e.screenWorkspaces
+pub def vwFocusedScreen(e: VirtualWorkspaceEngine a): Option Int = @e.focusedScreenId
 
-pub def vwStackAt(e: VirtualWorkspaceEngine a, ws: Int): List a =
-    match listNthOpt(cellGet(e.stacks), ws) {
-        Some(st) -> st,
-        None -> Nil,
-    }
-
-pub def vwActiveLayout(e: VirtualWorkspaceEngine a): WorkspaceLayoutState =
-    match listNthOpt(cellGet(e.layouts), cellGet(e.active)) {
-        Some(l) -> l,
-        None -> defaultWorkspaceLayoutState(),
-    }
-
-pub def vwSetActiveLayout(e: VirtualWorkspaceEngine a, l: WorkspaceLayoutState): Void =
-    cellSet(e.layouts, listReplaceAt(cellGet(e.layouts), cellGet(e.active), l))
-
-pub def vwActiveWindows(e: VirtualWorkspaceEngine a): List a =
-    vwStackAt(e, cellGet(e.active))
-
-pub def vwInactiveWindows(e: VirtualWorkspaceEngine a): List a = {
-    let act = cellGet(e.active);
-    let outRev: Cell (List a) = cellNew(Nil);
-    let cur = cellNew(cellGet(e.stacks));
-    let idx = cellNew(0);
-    while (match cellGet(cur) { Nil -> false, _ -> true }) {
-        match cellGet(cur) {
-            Cons(st, r) -> {
-                if (cellGet(idx) != act) {
-                    let cs = cellNew(st);
-                    while (match cellGet(cs) { Nil -> false, _ -> true }) {
-                        match cellGet(cs) {
-                            Cons(id, sr) -> { cellSet(outRev, Cons(id, cellGet(outRev))); cellSet(cs, sr) },
-                            Nil -> (),
-                        }
-                    }
-                } else ();
-                cellSet(idx, cellGet(idx) + 1);
-                cellSet(cur, r)
+def swGetWs(sw: List (Int, Int), sid: Int): Option Int = {
+    let cur = cell sw;
+    let res: Cell (Option Int) = cell None;
+    while (match @cur { Nil -> false, _ -> match @res { None -> true, Some(_) -> false } }) {
+        match @cur {
+            Cons((s, w), r) -> {
+                if (s == sid) res <- Some(w) else ();
+                cur <- r
             },
             Nil -> (),
         }
     };
-    listRev(cellGet(outRev))
+    @res
 }
+
+def swGetScreen(sw: List (Int, Int), ws: Int): Option Int = {
+    let cur = cell sw;
+    let res: Cell (Option Int) = cell None;
+    while (match @cur { Nil -> false, _ -> match @res { None -> true, Some(_) -> false } }) {
+        match @cur {
+            Cons((s, w), r) -> {
+                if (w == ws) res <- Some(s) else ();
+                cur <- r
+            },
+            Nil -> (),
+        }
+    };
+    @res
+}
+
+def swReplace(sw: List (Int, Int), sid: Int, newWs: Int): List (Int, Int) =
+    listMap(sw, (p: (Int, Int)) -> {
+        let (s, w) = p;
+        if (s == sid) (s, newWs) else (s, w)
+    })
+
+def swEq(a: List (Int, Int), b: List (Int, Int)): Bool =
+    listEqualsBy(a, b, (p1, p2) -> {
+        let (s1, w1) = p1;
+        let (s2, w2) = p2;
+        s1 == s2 && w1 == w2
+    })
+
+pub def vwWorkspaceForScreen(e: VirtualWorkspaceEngine a, screenId: Int): Option Int =
+    swGetWs(@e.screenWorkspaces, screenId)
+
+pub def vwScreenForWorkspace(e: VirtualWorkspaceEngine a, ws: Int): Option Int =
+    swGetScreen(@e.screenWorkspaces, ws)
+
+pub def vwVisibleWorkspaces(e: VirtualWorkspaceEngine a): List Int =
+    match @e.screenWorkspaces {
+        Nil -> [@e.active],
+        sw -> listMap(sw, (p: (Int, Int)) -> { let (_, w) = p; w }),
+    }
+
+pub def vwIsWorkspaceVisible(e: VirtualWorkspaceEngine a, ws: Int): Bool =
+    listContainsBy(vwVisibleWorkspaces(e), ws, (a, b) -> a == b)
+
+pub def vwStackAt(e: VirtualWorkspaceEngine a, ws: Int): List a =
+    match listNthOpt(@e.stacks, ws) {
+        Some(st) -> st,
+        None -> Nil,
+    }
+
+pub def vwLayoutAt(e: VirtualWorkspaceEngine a, ws: Int): WorkspaceLayoutState =
+    match listNthOpt(@e.layouts, ws) {
+        Some(l) -> l,
+        None -> defaultWorkspaceLayoutState(),
+    }
+
+pub def vwSetLayoutAt(e: VirtualWorkspaceEngine a, ws: Int, l: WorkspaceLayoutState): Void =
+    e.layouts <- listReplaceAt(@e.layouts, ws, l)
+
+pub def vwActiveLayout(e: VirtualWorkspaceEngine a): WorkspaceLayoutState =
+    vwLayoutAt(e, @e.active)
+
+pub def vwSetActiveLayout(e: VirtualWorkspaceEngine a, l: WorkspaceLayoutState): Void =
+    vwSetLayoutAt(e, @e.active, l)
+
+pub def vwActiveWindows(e: VirtualWorkspaceEngine a): List a =
+    vwStackAt(e, @e.active)
+
+pub def vwVisibleWindows(e: VirtualWorkspaceEngine a): List a = {
+    let vis = vwVisibleWorkspaces(e);
+    let outRev: Cell (List a) = cell Nil;
+    let cv = cell vis;
+    while (match @cv { Nil -> false, _ -> true }) {
+        match @cv {
+            Cons(ws, vr) -> {
+                let cs = cell vwStackAt(e, ws);
+                while (match @cs { Nil -> false, _ -> true }) {
+                    match @cs {
+                        Cons(id, sr) -> { outRev <- Cons(id, @outRev); cs <- sr },
+                        Nil -> (),
+                    }
+                };
+                cv <- vr
+            },
+            Nil -> (),
+        }
+    };
+    listRev(@outRev)
+}
+
+pub def vwInactiveWindows(e: VirtualWorkspaceEngine a): List a = {
+    let vis = vwVisibleWorkspaces(e);
+    let outRev: Cell (List a) = cell Nil;
+    let cur = cell @e.stacks;
+    let idx = cell 0;
+    while (match @cur { Nil -> false, _ -> true }) {
+        match @cur {
+            Cons(st, r) -> {
+                if (!listContainsBy(vis, @idx, (x, y) -> x == y)) {
+                    let cs = cell st;
+                    while (match @cs { Nil -> false, _ -> true }) {
+                        match @cs {
+                            Cons(id, sr) -> { outRev <- Cons(id, @outRev); cs <- sr },
+                            Nil -> (),
+                        }
+                    }
+                } else ();
+                idx <- @idx + 1;
+                cur <- r
+            },
+            Nil -> (),
+        }
+    };
+    listRev(@outRev)
+}
+
+def pickFreeWorkspace(e: VirtualWorkspaceEngine a, usedWs: List Int): Option Int = {
+    let cnt = @e.count;
+    // Pass 1: prefer lowest-index unmapped workspace that is also empty.
+    let chosen: Cell (Option Int) = cell None;
+    let i = cell 0;
+    while (@i < cnt && (match @chosen { None -> true, Some(_) -> false })) {
+        let w = @i;
+        if (!listContainsBy(usedWs, w, (x, y) -> x == y) && vwWindowCount(e, w) == 0) {
+            chosen <- Some(w)
+        } else ();
+        i <- w + 1
+    };
+    // Pass 2: fallback to lowest-index unmapped workspace even if occupied.
+    match @chosen {
+        Some(w) -> Some(w),
+        None -> {
+            let j = cell 0;
+            while (@j < cnt && (match @chosen { None -> true, Some(_) -> false })) {
+                let w = @j;
+                if (!listContainsBy(usedWs, w, (x, y) -> x == y)) {
+                    chosen <- Some(w)
+                } else ();
+                j <- w + 1
+            };
+            @chosen
+        },
+    }
+}
+
+/// Synchronize active physical screens with the 1-screen <-> 1-workspace bijection.
+/// - Preserves existing mappings for screens that stay connected.
+/// - On first sync (when `screenWorkspaces` is empty), applies valid `restoredScreenWorkspaces`
+///   and maps the primary screen to `e.active` if not already restored.
+/// - Assigns newly connected screens to unoccupied workspaces (preferring empty ones).
+/// - Drops disconnected screens cleanly (their workspaces become hidden/inactive without losing windows).
+/// Returns `true` if screen mappings or focused screen changed.
+pub def vwSyncScreens(
+    e: VirtualWorkspaceEngine a,
+    screenIds: List Int,
+    restoredScreenWorkspaces: List (Int, Int),
+    restoredFocusedScreenId: Option Int
+): Bool = {
+    let uniqueIds = listUniqueBy(screenIds, (x, y) -> x == y);
+    if (listLen(uniqueIds) == 0) false
+    else {
+        let oldSW = @e.screenWorkspaces;
+        let oldFocused = @e.focusedScreenId;
+        let cnt = @e.count;
+        let firstSync = listLen(oldSW) == 0;
+        let assigned: Cell (List (Int, Int)) = cell Nil;
+        let usedWs: Cell (List Int) = cell Nil;
+
+        // Pass A: preserve existing mappings for still-connected screens
+        let ca = cell uniqueIds;
+        while (match @ca { Nil -> false, _ -> true }) {
+            match @ca {
+                Cons(sid, r) -> {
+                    match swGetWs(oldSW, sid) {
+                        Some(ws) if (ws >= 0 && ws < cnt && !listContainsBy(@usedWs, ws, (x, y) -> x == y)) -> {
+                            assigned <- Cons((sid, ws), @assigned);
+                            usedWs <- Cons(ws, @usedWs)
+                        },
+                        _ -> (),
+                    };
+                    ca <- r
+                },
+                Nil -> (),
+            }
+        };
+
+        // Pass B: on first sync, honor restored screen mappings and primary activeWorkspace
+        if (firstSync) {
+            let cb = cell uniqueIds;
+            while (match @cb { Nil -> false, _ -> true }) {
+                match @cb {
+                    Cons(sid, r) -> {
+                        if (match swGetWs(@assigned, sid) { None -> true, Some(_) -> false }) {
+                            match swGetWs(restoredScreenWorkspaces, sid) {
+                                Some(ws) if (ws >= 0 && ws < cnt && !listContainsBy(@usedWs, ws, (x, y) -> x == y)) -> {
+                                    assigned <- Cons((sid, ws), @assigned);
+                                    usedWs <- Cons(ws, @usedWs)
+                                },
+                                _ -> (),
+                            }
+                        } else ();
+                        cb <- r
+                    },
+                    Nil -> (),
+                }
+            };
+            match uniqueIds {
+                Cons(primarySid, _) ->
+                    if (match swGetWs(@assigned, primarySid) { None -> true, Some(_) -> false }) {
+                        let act = clampInt(@e.active, 0, cnt - 1);
+                        if (!listContainsBy(@usedWs, act, (x, y) -> x == y)) {
+                            assigned <- Cons((primarySid, act), @assigned);
+                            usedWs <- Cons(act, @usedWs)
+                        } else ()
+                    } else (),
+                Nil -> (),
+            }
+        } else ();
+
+        // Pass C: assign any remaining connected screens to unoccupied workspaces
+        let cc = cell uniqueIds;
+        while (match @cc { Nil -> false, _ -> true }) {
+            match @cc {
+                Cons(sid, r) -> {
+                    if (match swGetWs(@assigned, sid) { None -> true, Some(_) -> false }) {
+                        match pickFreeWorkspace(e, @usedWs) {
+                            Some(ws) -> {
+                                assigned <- Cons((sid, ws), @assigned);
+                                usedWs <- Cons(ws, @usedWs)
+                            },
+                            None -> (),
+                        }
+                    } else ();
+                    cc <- r
+                },
+                Nil -> (),
+            }
+        };
+
+        // Rebuild in `uniqueIds` screen order
+        let orderedRev: Cell (List (Int, Int)) = cell Nil;
+        let co = cell uniqueIds;
+        while (match @co { Nil -> false, _ -> true }) {
+            match @co {
+                Cons(sid, r) -> {
+                    match swGetWs(@assigned, sid) {
+                        Some(ws) -> orderedRev <- Cons((sid, ws), @orderedRev),
+                        None -> (),
+                    };
+                    co <- r
+                },
+                Nil -> (),
+            }
+        };
+        let nextSW = listRev(@orderedRev);
+
+        let nextFocused = match oldFocused {
+            Some(fsid) if (match swGetWs(nextSW, fsid) { Some(_) -> true, None -> false }) -> Some(fsid),
+            _ -> {
+                let fromRestored = if (firstSync) {
+                    match restoredFocusedScreenId {
+                        Some(rfsid) if (match swGetWs(nextSW, rfsid) { Some(_) -> true, None -> false }) -> Some(rfsid),
+                        _ -> None,
+                    }
+                } else None;
+                match fromRestored {
+                    Some(rfsid) -> Some(rfsid),
+                    None -> match nextSW {
+                        Cons((sid0, _), _) -> Some(sid0),
+                        Nil -> None,
+                    },
+                }
+            },
+        };
+
+        e.screenWorkspaces <- nextSW;
+        e.focusedScreenId <- nextFocused;
+        match nextFocused {
+            Some(fsid) -> match swGetWs(nextSW, fsid) {
+                Some(ws) -> e.active <- ws,
+                None -> (),
+            },
+            None -> (),
+        };
+        !swEq(oldSW, nextSW) || !optEqBy(oldFocused, nextFocused, (x, y) -> x == y)
+    }
+}
+
+pub def vwFocusScreen(e: VirtualWorkspaceEngine a, screenId: Int): Option Int =
+    match swGetWs(@e.screenWorkspaces, screenId) {
+        Some(ws) -> {
+            e.focusedScreenId <- Some(screenId);
+            e.active <- ws;
+            Some(ws)
+        },
+        None -> None,
+    }
 
 pub def vwAllWindows(e: VirtualWorkspaceEngine a): List a = {
     let outRev: Cell (List a) = cellNew(Nil);
@@ -669,7 +1058,14 @@ pub def vwResizeCount(e: VirtualWorkspaceEngine a, requestedCount: Int, eqFn: (a
                 Nil -> cellSet(e.focusedByWs, wsFocusRemove(cellGet(e.focusedByWs), lastIdx)),
             }
         } else ();
-        cellSet(e.count, newCount)
+        cellSet(e.count, newCount);
+        // Re-validate screenWorkspaces bijection after shrinking workspaceCount
+        let oldSW = @e.screenWorkspaces;
+        if (listLen(oldSW) > 0) {
+            let sids = listMap(oldSW, (p: (Int, Int)) -> { let (s, _) = p; s });
+            let _ = vwSyncScreens(e, sids, Nil, None);
+            ()
+        } else ()
     }
 }
 
@@ -743,186 +1139,304 @@ pub def vwReconcile(
         cellSet(ws, wIdx + 1)
     };
 
-    // 2. Track currently assigned windows & update active focus if currentlyFocused is on active
-    let assigned: Cell (List a) = cellNew(vwAllWindows(e));
+    // 2. Track currently assigned windows & update focus if currentlyFocused is on any visible workspace
+    let assigned: Cell (List a) = cell vwAllWindows(e);
+    let visWorkspaces = vwVisibleWorkspaces(e);
     match currentlyFocused {
-        Some(cf) if (listContainsBy(vwStackAt(e, act), cf, eqFn)) ->
-            cellSet(e.focusedByWs, wsFocusSet(cellGet(e.focusedByWs), act, cf)),
-        _ -> (),
+        Some(cf) -> match vwWorkspaceContaining(e, cf, eqFn) {
+            Some(cfWs) if (listContainsBy(visWorkspaces, cfWs, (x, y) -> x == y)) ->
+                e.focusedByWs <- wsFocusSet(@e.focusedByWs, cfWs, cf),
+            _ -> (),
+        },
+        None -> (),
     };
 
     // 3. Route newly discovered windows
-    let anchorFocus = vwActiveFocused(e, eqFn);
-    let cd = cellNew(uniqueDisc);
-    while (match cellGet(cd) { Nil -> false, _ -> true }) {
-        match cellGet(cd) {
+    let cd = cell uniqueDisc;
+    while (match @cd { Nil -> false, _ -> true }) {
+        match @cd {
             Cons(id, r) -> {
-                if (!listContainsBy(cellGet(assigned), id, eqFn)) {
-                    cellSet(assigned, Cons(id, cellGet(assigned)));
+                if (!listContainsBy(@assigned, id, eqFn)) {
+                    assigned <- Cons(id, @assigned);
                     let targetWs = match assignedWorkspace(id) {
                         Some(w) if (w >= 0 && w < cnt) -> w,
                         _ -> act,
                     };
-                    if (targetWs != act) {
+                    if (!listContainsBy(visWorkspaces, targetWs, (x, y) -> x == y)) {
                         let st = vwStackAt(e, targetWs);
-                        cellSet(e.stacks, listReplaceAt(cellGet(e.stacks), targetWs, Cons(id, st)));
-                        cellSet(e.focusedByWs, wsFocusSet(cellGet(e.focusedByWs), targetWs, id));
-                        cellSet(autoShiftedRev, Cons(id, cellGet(autoShiftedRev)))
+                        e.stacks <- listReplaceAt(@e.stacks, targetWs, Cons(id, st));
+                        e.focusedByWs <- wsFocusSet(@e.focusedByWs, targetWs, id);
+                        autoShiftedRev <- Cons(id, @autoShiftedRev)
                     } else {
-                        let actStack = vwStackAt(e, act);
+                        let tgtStack = vwStackAt(e, targetWs);
+                        let anchorFocus = vwFocusedFor(e, targetWs, eqFn);
                         let nextStack = match anchorFocus {
-                            Some(anchor) -> match listIndexOfBy(actStack, (x) -> eqFn(x, anchor)) {
+                            Some(anchor) -> match listIndexOfBy(tgtStack, (x) -> eqFn(x, anchor)) {
                                 Some(anchorIdx) if (canInsertBeforeFocus(id, anchor)) ->
-                                    listInsertAt(actStack, anchorIdx, id),
-                                _ -> listAppend(actStack, [id]),
+                                    listInsertAt(tgtStack, anchorIdx, id),
+                                _ -> listAppend(tgtStack, [id]),
                             },
-                            None -> listAppend(actStack, [id]),
+                            None -> listAppend(tgtStack, [id]),
                         };
-                        cellSet(e.stacks, listReplaceAt(cellGet(e.stacks), act, nextStack));
+                        e.stacks <- listReplaceAt(@e.stacks, targetWs, nextStack);
                         let isCurFocused = match currentlyFocused { Some(cf) -> eqFn(cf, id), None -> false };
-                        let hasFocus = match wsFocusGet(cellGet(e.focusedByWs), act) { Some(_) -> true, None -> false };
+                        let hasFocus = match wsFocusGet(@e.focusedByWs, targetWs) { Some(_) -> true, None -> false };
                         if (isCurFocused || !hasFocus) {
-                            cellSet(e.focusedByWs, wsFocusSet(cellGet(e.focusedByWs), act, id))
+                            e.focusedByWs <- wsFocusSet(@e.focusedByWs, targetWs, id)
                         } else ()
                     }
                 } else ();
-                cellSet(cd, r)
+                cd <- r
             },
             Nil -> (),
         }
     };
 
-    // 4. Normalize active workspace focus
-    let finalActiveStack = vwStackAt(e, act);
-    let validActiveFocus = match wsFocusGet(cellGet(e.focusedByWs), act) {
-        Some(f) -> listContainsBy(finalActiveStack, f, eqFn),
-        None -> false,
-    };
-    if (!validActiveFocus) {
-        match finalActiveStack {
-            Cons(h, _) -> cellSet(e.focusedByWs, wsFocusSet(cellGet(e.focusedByWs), act, h)),
-            Nil -> cellSet(e.focusedByWs, wsFocusRemove(cellGet(e.focusedByWs), act)),
+    // 4. Normalize focus for every visible workspace
+    let cv = cell visWorkspaces;
+    while (match @cv { Nil -> false, _ -> true }) {
+        match @cv {
+            Cons(vws, vr) -> {
+                let finalStack = vwStackAt(e, vws);
+                let validFocus = match wsFocusGet(@e.focusedByWs, vws) {
+                    Some(f) -> listContainsBy(finalStack, f, eqFn),
+                    None -> false,
+                };
+                if (!validFocus) {
+                    match finalStack {
+                        Cons(h, _) -> e.focusedByWs <- wsFocusSet(@e.focusedByWs, vws, h),
+                        Nil -> e.focusedByWs <- wsFocusRemove(@e.focusedByWs, vws),
+                    }
+                } else ();
+                cv <- vr
+            },
+            Nil -> (),
         }
-    } else ();
+    };
 
-    let stacksChanged = !listEqualsBy(beforeStacks, cellGet(e.stacks), (s1, s2) -> listEqualsBy(s1, s2, eqFn));
-    (stacksChanged, listRev(cellGet(autoShiftedRev)))
+    let stacksChanged = !listEqualsBy(beforeStacks, @e.stacks, (s1, s2) -> listEqualsBy(s1, s2, eqFn));
+    (stacksChanged, listRev(@autoShiftedRev))
 }
 
-pub def vwSwitchTo(e: VirtualWorkspaceEngine a, target: Int, eqFn: (a, a) -> Bool): Bool = {
-    let cnt = cellGet(e.count);
-    if (target < 0 || target >= cnt || target == cellGet(e.active)) false
+def normalizeWsFocus(e: VirtualWorkspaceEngine a, ws: Int, eqFn: (a, a) -> Bool): Void = {
+    let st = vwStackAt(e, ws);
+    let valid = match wsFocusGet(@e.focusedByWs, ws) {
+        Some(f) -> listContainsBy(st, f, eqFn),
+        None -> false,
+    };
+    if (!valid) {
+        match st {
+            Cons(h, _) -> e.focusedByWs <- wsFocusSet(@e.focusedByWs, ws, h),
+            Nil -> e.focusedByWs <- wsFocusRemove(@e.focusedByWs, ws),
+        }
+    } else ()
+}
+
+/// Switch `targetScreenId` (or the focused screen if `None`) to `targetWs`:
+/// - If `targetWs` is already on `targetScreenId`: idempotent (`SwitchNoOp` or `SwitchFocusScreen`).
+/// - If `targetWs` is displayed on another screen `B`: **swaps** workspaces between `targetScreenId` and `B` (`SwitchSwapped`).
+/// - If `targetWs` is hidden: displays `targetWs` on `targetScreenId` and hides its previous workspace (`SwitchReplaced`).
+pub def vwSwitchWorkspaceOnScreen(
+    e: VirtualWorkspaceEngine a,
+    targetScreenIdOpt: Option Int,
+    targetWs: Int,
+    eqFn: (a, a) -> Bool
+): SwitchOutcome = {
+    let cnt = @e.count;
+    if (targetWs < 0 || targetWs >= cnt) SwitchNoOp
     else {
-        cellSet(e.active, target);
-        let st = vwStackAt(e, target);
-        let valid = match wsFocusGet(cellGet(e.focusedByWs), target) {
-            Some(f) -> listContainsBy(st, f, eqFn),
-            None -> false,
-        };
-        if (!valid) {
-            match st {
-                Cons(h, _) -> cellSet(e.focusedByWs, wsFocusSet(cellGet(e.focusedByWs), target, h)),
-                Nil -> cellSet(e.focusedByWs, wsFocusRemove(cellGet(e.focusedByWs), target)),
-            }
-        } else ();
-        true
+        let sw = @e.screenWorkspaces;
+        match sw {
+            Nil -> {
+                if (targetWs == @e.active) SwitchNoOp
+                else {
+                    let oldWs = @e.active;
+                    e.active <- targetWs;
+                    normalizeWsFocus(e, targetWs, eqFn);
+                    SwitchReplaced { targetScreenId: 0, oldWorkspace: oldWs, newWorkspace: targetWs }
+                }
+            },
+            _ -> {
+                let resolvedSidOpt = match targetScreenIdOpt {
+                    Some(sid) if (match swGetWs(sw, sid) { Some(_) -> true, None -> false }) -> Some(sid),
+                    _ -> match @e.focusedScreenId {
+                        Some(fsid) if (match swGetWs(sw, fsid) { Some(_) -> true, None -> false }) -> Some(fsid),
+                        _ -> match sw { Cons((s0, _), _) -> Some(s0), Nil -> None },
+                    },
+                };
+                match resolvedSidOpt {
+                    None -> SwitchNoOp,
+                    Some(screenA) -> match swGetWs(sw, screenA) {
+                        None -> SwitchNoOp,
+                        Some(wsA) -> {
+                            let prevFocused = @e.focusedScreenId;
+                            e.focusedScreenId <- Some(screenA);
+                            e.active <- targetWs;
+                            if (wsA == targetWs) {
+                                normalizeWsFocus(e, targetWs, eqFn);
+                                if (optEqBy(prevFocused, Some(screenA), (x, y) -> x == y)) SwitchNoOp
+                                else SwitchFocusScreen { targetScreenId: screenA, targetWorkspace: targetWs }
+                            } else {
+                                match swGetScreen(sw, targetWs) {
+                                    Some(screenB) -> {
+                                        // Swap: screenA gets targetWs, screenB gets wsA
+                                        let swapped1 = swReplace(sw, screenA, targetWs);
+                                        let swapped2 = swReplace(swapped1, screenB, wsA);
+                                        e.screenWorkspaces <- swapped2;
+                                        normalizeWsFocus(e, targetWs, eqFn);
+                                        normalizeWsFocus(e, wsA, eqFn);
+                                        SwitchSwapped {
+                                            screenA: screenA,
+                                            screenB: screenB,
+                                            workspaceA: targetWs,
+                                            workspaceB: wsA,
+                                        }
+                                    },
+                                    None -> {
+                                        e.screenWorkspaces <- swReplace(sw, screenA, targetWs);
+                                        normalizeWsFocus(e, targetWs, eqFn);
+                                        SwitchReplaced {
+                                            targetScreenId: screenA,
+                                            oldWorkspace: wsA,
+                                            newWorkspace: targetWs,
+                                        }
+                                    },
+                                }
+                            }
+                        },
+                    },
+                }
+            },
+        }
     }
 }
 
+pub def vwSwitchTo(e: VirtualWorkspaceEngine a, target: Int, eqFn: (a, a) -> Bool): Bool =
+    match vwSwitchWorkspaceOnScreen(e, None, target, eqFn) {
+        SwitchNoOp -> false,
+        _ -> true,
+    }
+
 pub def vwMoveWindow(e: VirtualWorkspaceEngine a, id: a, target: Int, eqFn: (a, a) -> Bool): (Bool, Option a) = {
-    let cnt = cellGet(e.count);
+    let cnt = @e.count;
     if (target < 0 || target >= cnt) (false, vwActiveFocused(e, eqFn))
     else match vwWorkspaceContaining(e, id, eqFn) {
         None -> (false, vwActiveFocused(e, eqFn)),
-        Some(source) if (source == target) -> (false, vwActiveFocused(e, eqFn)),
+        Some(source) if (source == target) -> (false, vwFocusedFor(e, source, eqFn)),
         Some(source) -> {
             let srcStack = vwStackAt(e, source);
             match listIndexOfBy(srcStack, (x) -> eqFn(x, id)) {
-                None -> (false, vwActiveFocused(e, eqFn)),
+                None -> (false, vwFocusedFor(e, source, eqFn)),
                 Some(oldIdx) -> {
                     let nextSrc = listRemoveAt(srcStack, oldIdx);
-                    cellSet(e.stacks, listReplaceAt(cellGet(e.stacks), source, nextSrc));
-                    let wasFocused = match wsFocusGet(cellGet(e.focusedByWs), source) {
+                    e.stacks <- listReplaceAt(@e.stacks, source, nextSrc);
+                    let wasFocused = match wsFocusGet(@e.focusedByWs, source) {
                         Some(f) -> eqFn(f, id),
                         None -> false,
                     };
                     if (wasFocused) {
                         let slen = listLen(nextSrc);
                         if (slen == 0) {
-                            cellSet(e.focusedByWs, wsFocusRemove(cellGet(e.focusedByWs), source))
+                            e.focusedByWs <- wsFocusRemove(@e.focusedByWs, source)
                         } else {
                             let nextIdx = if (oldIdx < slen) oldIdx else slen - 1;
                             match listNthOpt(nextSrc, nextIdx) {
-                                Some(nf) -> cellSet(e.focusedByWs, wsFocusSet(cellGet(e.focusedByWs), source, nf)),
+                                Some(nf) -> e.focusedByWs <- wsFocusSet(@e.focusedByWs, source, nf),
                                 None -> (),
                             }
                         }
                     } else ();
                     let dstStack = listFilter(vwStackAt(e, target), (x) -> !eqFn(x, id));
-                    cellSet(e.stacks, listReplaceAt(cellGet(e.stacks), target, Cons(id, dstStack)));
-                    cellSet(e.focusedByWs, wsFocusSet(cellGet(e.focusedByWs), target, id));
-                    (true, vwActiveFocused(e, eqFn))
+                    e.stacks <- listReplaceAt(@e.stacks, target, Cons(id, dstStack));
+                    e.focusedByWs <- wsFocusSet(@e.focusedByWs, target, id);
+                    (true, vwFocusedFor(e, source, eqFn))
                 },
             }
         },
     }
 }
 
-pub def vwHandleExternalFocus(e: VirtualWorkspaceEngine a, id: a, eqFn: (a, a) -> Bool): Option Int =
+/// Handle external focus on window `id`:
+/// - If `id`'s workspace is already visible on some screen `S`, shifts focus to `S` without moving any windows.
+/// - If `id`'s workspace is hidden, brings it onto the currently focused screen (replacing that screen's workspace).
+pub def vwHandleExternalFocusMulti(e: VirtualWorkspaceEngine a, id: a, eqFn: (a, a) -> Bool): ExternalFocusOutcome =
     match vwWorkspaceContaining(e, id, eqFn) {
-        None -> None,
+        None -> ExtFocusIgnored,
         Some(ws) -> {
-            cellSet(e.focusedByWs, wsFocusSet(cellGet(e.focusedByWs), ws, id));
-            if (ws != cellGet(e.active)) {
-                cellSet(e.active, ws);
-                Some(ws)
-            } else None
+            e.focusedByWs <- wsFocusSet(@e.focusedByWs, ws, id);
+            let sw = @e.screenWorkspaces;
+            match sw {
+                Nil ->
+                    if (ws != @e.active) {
+                        e.active <- ws;
+                        ExtFocusBroughtHidden { screenId: 0, workspace: ws }
+                    } else ExtFocusVisibleScreen { screenId: 0, workspace: ws, screenChanged: false },
+                _ -> match swGetScreen(sw, ws) {
+                    Some(sid) -> {
+                        let changed = !optEqBy(@e.focusedScreenId, Some(sid), (x, y) -> x == y);
+                        e.focusedScreenId <- Some(sid);
+                        e.active <- ws;
+                        ExtFocusVisibleScreen { screenId: sid, workspace: ws, screenChanged: changed }
+                    },
+                    None -> {
+                        let targetSid = match @e.focusedScreenId {
+                            Some(fsid) if (match swGetWs(sw, fsid) { Some(_) -> true, None -> false }) -> fsid,
+                            _ -> match sw { Cons((s0, _), _) -> s0, Nil -> 0 },
+                        };
+                        e.screenWorkspaces <- swReplace(sw, targetSid, ws);
+                        e.focusedScreenId <- Some(targetSid);
+                        e.active <- ws;
+                        ExtFocusBroughtHidden { screenId: targetSid, workspace: ws }
+                    },
+                },
+            }
         },
     }
 
-pub def vwSetActiveFocus(e: VirtualWorkspaceEngine a, idOpt: Option a, eqFn: (a, a) -> Bool): Void = {
-    let act = cellGet(e.active);
-    let st = vwStackAt(e, act);
+pub def vwHandleExternalFocus(e: VirtualWorkspaceEngine a, id: a, eqFn: (a, a) -> Bool): Option Int =
+    match vwHandleExternalFocusMulti(e, id, eqFn) {
+        ExtFocusBroughtHidden { screenId: _, workspace: ws } -> Some(ws),
+        _ -> None,
+    }
+
+pub def vwSetFocusFor(e: VirtualWorkspaceEngine a, ws: Int, idOpt: Option a, eqFn: (a, a) -> Bool): Void = {
+    let st = vwStackAt(e, ws);
     match idOpt {
         Some(val) ->
-            if (listContainsBy(st, val, eqFn)) cellSet(e.focusedByWs, wsFocusSet(cellGet(e.focusedByWs), act, val))
+            if (listContainsBy(st, val, eqFn)) e.focusedByWs <- wsFocusSet(@e.focusedByWs, ws, val)
             else (),
         None ->
-            if (listLen(st) == 0) cellSet(e.focusedByWs, wsFocusRemove(cellGet(e.focusedByWs), act))
+            if (listLen(st) == 0) e.focusedByWs <- wsFocusRemove(@e.focusedByWs, ws)
             else (),
     }
 }
 
-pub def vwReplaceActiveStack(e: VirtualWorkspaceEngine a, newOrder: List a, eqFn: (a, a) -> Bool): Void = {
-    let act = cellGet(e.active);
-    let curStack = vwStackAt(e, act);
+pub def vwSetActiveFocus(e: VirtualWorkspaceEngine a, idOpt: Option a, eqFn: (a, a) -> Bool): Void =
+    vwSetFocusFor(e, @e.active, idOpt, eqFn)
+
+pub def vwReplaceStack(e: VirtualWorkspaceEngine a, ws: Int, newOrder: List a, eqFn: (a, a) -> Bool): Void = {
+    let curStack = vwStackAt(e, ws);
     let filtered = listUniqueBy(
         listFilter(newOrder, (id) -> listContainsBy(curStack, id, eqFn)),
         eqFn
     );
-    let extraRev: Cell (List a) = cellNew(Nil);
-    let cc = cellNew(curStack);
-    while (match cellGet(cc) { Nil -> false, _ -> true }) {
-        match cellGet(cc) {
+    let extraRev: Cell (List a) = cell Nil;
+    let cc = cell curStack;
+    while (match @cc { Nil -> false, _ -> true }) {
+        match @cc {
             Cons(id, r) -> {
-                if (!listContainsBy(filtered, id, eqFn) && !listContainsBy(cellGet(extraRev), id, eqFn)) {
-                    cellSet(extraRev, Cons(id, cellGet(extraRev)))
+                if (!listContainsBy(filtered, id, eqFn) && !listContainsBy(@extraRev, id, eqFn)) {
+                    extraRev <- Cons(id, @extraRev)
                 } else ();
-                cellSet(cc, r)
+                cc <- r
             },
             Nil -> (),
         }
     };
-    let finalStack = listAppend(filtered, listRev(cellGet(extraRev)));
-    cellSet(e.stacks, listReplaceAt(cellGet(e.stacks), act, finalStack));
-    let valid = match wsFocusGet(cellGet(e.focusedByWs), act) {
-        Some(f) -> listContainsBy(finalStack, f, eqFn),
-        None -> false,
-    };
-    if (!valid) {
-        match finalStack {
-            Cons(h, _) -> cellSet(e.focusedByWs, wsFocusSet(cellGet(e.focusedByWs), act, h)),
-            Nil -> cellSet(e.focusedByWs, wsFocusRemove(cellGet(e.focusedByWs), act)),
-        }
-    } else ()
+    let finalStack = listAppend(filtered, listRev(@extraRev));
+    e.stacks <- listReplaceAt(@e.stacks, ws, finalStack);
+    normalizeWsFocus(e, ws, eqFn)
 }
+
+pub def vwReplaceActiveStack(e: VirtualWorkspaceEngine a, newOrder: List a, eqFn: (a, a) -> Bool): Void =
+    vwReplaceStack(e, @e.active, newOrder, eqFn)

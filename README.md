@@ -26,7 +26,7 @@
 ## Why Talus?
 
 - **Deterministic Master-Stack Layouts**: `Tall`, `Mirror Tall`, and `Full` layouts with live-adjustable master ratio, master count, outer/inner gaps (0–64 pt), per-window float toggling, and automatic restoration of parked windows on pause or quit.
-- **Native Spaces or Instant Virtual Workspaces**: Follow macOS Spaces (`mode = "native"`) or switch to Talus's zero-animation virtual workspaces (`mode = "virtual"`, 1–9) with 1px off-screen parking, per-workspace layout memory, atomic `0o600` session persistence, and click-to-switch menu-bar segments.
+- **Native Spaces or Multi-Monitor Virtual Workspaces**: Follow macOS Spaces (`mode = "native"`) or switch to Talus's zero-animation virtual workspaces (`mode = "virtual"`, 1–9) with 1-screen ↔ 1-workspace bijection across displays (switching to a workspace visible on another display swaps the two displays automatically), hotplug handling, multi-screen-safe 1px off-screen parking, per-workspace layout memory, atomic `0o600` session persistence, and click-to-switch menu-bar segments.
 - **Per-App `Actor` Concurrency**: Each managed application PID owns a dedicated serial `std.actor` mailbox (`AppExecState`) for Accessibility discovery and geometry writes—parallel across applications, coalesced within each application, with `AXEnhancedUserInterface` animation suppression and read-back frame settlement (handling apps like Zen that acknowledge AX writes before moving).
 - **Lag-Free Focus Delivery**: Queries the real frontmost process via dynamically loaded read-only `_SLPSGetFrontProcess` / `GetProcessPID` instead of stale `NSWorkspace` caches, uses minimal `AXMain` + `AXRaise` (+ `AXFrontmost` cross-app), waits for pending geometry barriers, and yields immediately to explicit pointer clicks.
 - **xmobar-Style Menu Bar & Native Settings UI**: Rich `<fc>`, `<box>`, `<fn>`, and `<sf>` (SF Symbols) markup, isolated process-group async status commands with JSON state export, and a native AppKit Settings window (`⌘,`) that edits `~/.talus.toml` via `std.toml.patch` without losing your comments.
@@ -136,7 +136,9 @@ The default modifier chord `<Mod>` is `Control + Option` (`⌃⌥`), customizabl
 | `<Mod> + Space` | Cycle layout: `Tall` → `Mirror Tall` → `Full` |
 | `<Mod> + T` | Toggle floating for the focused window |
 | `<Mod> + P` | Pause / resume tiling (restores parked windows when paused) |
-| `<Mod> + 1..9` | Switch to virtual workspace `1..count` (`mode = "virtual"`) |
+| `<Mod> + [` / `<Mod> + ]` | Focus previous / next physical display (left-to-right spatial order) |
+| `<Mod> + Shift + [` / `]` | Move focused window to previous / next display's workspace (`mode = "virtual"`) |
+| `<Mod> + 1..9` | Switch focused display to virtual workspace `1..count` (swaps if already shown on another display) |
 | `<Mod> + Shift + 1..9` | Throw focused window to virtual workspace `1..count` (`mode = "virtual"`) |
 
 > **Tip**: In `virtual` workspace mode, clicking any workspace segment in the menu bar switches directly to that workspace; right-clicking (or clicking the Talus icon / layout label) opens the menu.

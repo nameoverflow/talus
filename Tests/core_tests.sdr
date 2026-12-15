@@ -19,7 +19,7 @@ use layout.{
 }
 use screen_geometry.{
     VisibleWindowCandidate, accessibilityFrame, parkedWindowOrigin,
-    isParkedWindowFrame, matchesVisibleWindow, isSessionLocked
+    isParkedWindowFrame, isParkedWindowFrameAcrossScreens, matchesVisibleWindow, isSessionLocked
 }
 use window_stack.{
     stackNew, stackInsert, stackRemove, stackFocusNext, stackSwapNext, stackSwapMaster
@@ -32,7 +32,11 @@ use config.{
 }
 use virtual_workspaces.{
     PersistedWorkspaceSession, emptyPersistedSession, loadPersistedSessionFromPath,
-    vwNew, vwSeedFromCurrentDesktop, vwActiveWindows, vwActiveFocused,
+    persistedSessionToJson, persistedSessionFromJson, sessionScreenWorkspaces,
+    SwitchNoOp, SwitchFocusScreen, SwitchReplaced, SwitchSwapped,
+    vwNew, vwSeedFromCurrentDesktop, vwActiveWindows, vwVisibleWindows, vwInactiveWindows,
+    vwActiveFocused, vwScreenWorkspaces, vwFocusedScreen, vwWorkspaceForScreen, vwSyncScreens,
+    vwSwitchWorkspaceOnScreen, vwResizeCount,
     vwMoveWindow, vwWindowCount, vwSwitchTo, vwReconcile
 }
 use session_writer.{
@@ -46,12 +50,14 @@ use status_commands.{
     statusCommandsNew, statusCommandsValue, statusCommandsIsRunning, statusCommandsStopAll
 }
 use manager.{
-    ScreenSpec, CandidateWindow, WindowEffect, EffSetFrame, EffSetPosition, EffFocus,
-    kvkSpace, kvkAnsiT, kvkAnsiP,
+    ScreenSpec, CandidateWindow, WindowEffect, EffSetFrame, EffSetPosition, EffFocus, EffRelinquishFocus,
+    kvkSpace, kvkAnsiT, kvkAnsiP, kvkAnsiLeftBracket, kvkAnsiRightBracket,
     managerCoreNew, managerCoreRefresh, managerCoreMoveWindowToWorkspace,
-    managerCoreSwitchWorkspace, managerCoreBeginFocusDelivery, managerCoreCancelFocusDelivery,
+    managerCoreSwitchWorkspace, managerCoreSwitchWorkspaceOnScreen,
+    managerCoreMoveWindowToWorkspaceWithPointer, managerCoreHandleKeyWithPointer,
+    managerCoreBeginFocusDelivery, managerCoreCancelFocusDelivery,
     managerCoreHandleAxFocus, managerCoreHandleAppActivated, managerCoreSetLayoutMode,
-    managerCoreApplyConfig, managerCoreTile, managerCoreHandleKey
+    managerCoreApplyConfig, managerCoreTile, managerCoreHandleKey, managerCoreStatusSnapshot
 }
 
 def assertTrue(label: String, ok: Bool): Result Void String =
@@ -141,6 +147,27 @@ def testScreenGeometry(): Result Void String = {
     let rightScr = rectNew(1710.0, 0.0, 1920.0, 1080.0);
     let (dx, dy) = parkedWindowOrigin(900.0, 700.0, mainScr, [mainScr, rightScr]);
     assertTrue("park dual avoids right screen", dx == -899.0 && dy == 1106.0)?;
+
+    // 3 monitors side-by-side: sandwiched middle screen parks at an outer edge without intersecting any monitor
+    let leftScr = rectNew(-1440.0, 0.0, 1440.0, 900.0);
+    let midScr = rectNew(0.0, 0.0, 1440.0, 900.0);
+    let farRightScr = rectNew(1440.0, 0.0, 1920.0, 1080.0);
+    let triScreens = [leftScr, midScr, farRightScr];
+    let (tx, ty) = parkedWindowOrigin(800.0, 600.0, midScr, triScreens);
+    let parkedTri = rectNew(tx, ty, 800.0, 600.0);
+    assertTrue("park 3-monitor is parked across all screens", isParkedWindowFrameAcrossScreens(parkedTri, triScreens))?;
+    assertTrue("park 3-monitor does not spill onto left", !rectIntersects(leftScr, rectNew(tx, ty - 40.0, 799.0, 640.0)) || tx >= rectMaxX(farRightScr) - 1.5)?;
+
+    // Across-screens parked classification must NOT misclassify a window straddling two adjacent monitors
+    assertTrue("straddling window is NOT parked",
+        !isParkedWindowFrameAcrossScreens(rectNew(1439.0, 100.0, 800.0, 600.0), [midScr, farRightScr]))?;
+    // A window parked at midScr's right edge becomes unparked (spilling) once farRightScr is attached
+    assertTrue("old right-edge park spills onto newly attached right screen",
+        !isParkedWindowFrameAcrossScreens(rectNew(1439.0, 899.0, 800.0, 600.0), [midScr, farRightScr]))?;
+    assertTrue("outer left-edge park is parked across dual screens",
+        isParkedWindowFrameAcrossScreens(rectNew(-799.0, 899.0, 800.0, 600.0), [midScr, farRightScr]))?;
+    assertTrue("outer right-edge park is parked across dual screens",
+        isParkedWindowFrameAcrossScreens(rectNew(3359.0, 1079.0, 800.0, 600.0), [midScr, farRightScr]))?;
 
     let cands = [
         VisibleWindowCandidate { pid: 29852, windowId: Some(82740), bounds: rectNew(0.0, 34.0, 1710.0, 1073.0) },
@@ -288,6 +315,8 @@ def testVirtualWorkspacesAndSessionWriter(): Result Void String = {
         focusedWindowIdByWorkspace: snap0.focusedWindowIdByWorkspace,
         floatingWindowIds: snap0.floatingWindowIds,
         savedFramesByWindowId: snap0.savedFramesByWindowId,
+        screenWorkspaces: [("1", 3), ("2", 1)],
+        focusedScreenId: Some(1),
     };
     let _ = sessionWriterSubmit(writer, snap2);
     sessionWriterFlush(writer);
@@ -318,8 +347,8 @@ def testStatusMarkupAndCommands(): Result Void String = {
         statusStateFile: d.statusStateFile,
     };
     let spaces = [
-        SpaceEntry { id: intToI64(1), isCurrent: false, isFullscreen: false, windowCount: Some(1) },
-        SpaceEntry { id: intToI64(2), isCurrent: true, isFullscreen: true, windowCount: Some(1) },
+        SpaceEntry { id: intToI64(1), isCurrent: false, isVisible: false, isFullscreen: false, windowCount: Some(1) },
+        SpaceEntry { id: intToI64(2), isCurrent: true, isVisible: true, isFullscreen: true, windowCount: Some(1) },
     ];
     let values = StatusValues {
         spaces: Some(spaces), layout: "Tall", title: "Editor", count: 2, custom: "CPU",
@@ -431,6 +460,308 @@ def testManagerCore(): Result Void String = {
     Ok(())
 }
 
+def frameForKey(frames: List (Int64, Rect), k: Int64): Option Rect = {
+    let cur = cell frames;
+    let res: Cell (Option Rect) = cell None;
+    while (match @cur { Nil -> false, _ -> match @res { None -> true, Some(_) -> false } }) {
+        match @cur {
+            Cons((fk, r), rest) -> {
+                if (fk == k) res <- Some(r) else ();
+                cur <- rest
+            },
+            Nil -> (),
+        }
+    };
+    @res
+}
+
+def testMultiMonitor(): Result Void String = {
+    // 1. VirtualWorkspaceEngine bijection, swap, hotplug & session JSON round-trip
+    let eng = vwNew(5, 0.5, 1);
+    let ch0 = vwSyncScreens(eng, [10, 20], Nil, None);
+    assertTrue("vw sync 2 screens changed", ch0)?;
+    assertTrue("vw screen 10 -> ws 0", optEqBy(vwWorkspaceForScreen(eng, 10), Some(0), eqInt))?;
+    assertTrue("vw screen 20 -> ws 1", optEqBy(vwWorkspaceForScreen(eng, 20), Some(1), eqInt))?;
+    assertTrue("vw focused screen 10", optEqBy(vwFocusedScreen(eng), Some(10), eqInt))?;
+
+    vwSeedFromCurrentDesktop(
+        eng,
+        ["A", "B", "C"],
+        Some("A"),
+        (k) -> if (k == "A") Some(0) else if (k == "B") Some(1) else Some(2),
+        (_) -> None,
+        (_, _) -> None,
+        eqStr
+    );
+    assertTrue("vw visible windows = ws0 + ws1", listEqualsBy(vwVisibleWindows(eng), ["A", "B"], eqStr))?;
+    assertTrue("vw inactive windows = ws2 only", listEqualsBy(vwInactiveWindows(eng), ["C"], eqStr))?;
+
+    // Switch screen 10 (ws 0) to ws 1 (currently on screen 20) => SWAP!
+    let swapRes = vwSwitchWorkspaceOnScreen(eng, Some(10), 1, eqStr);
+    assertTrue("vw swap outcome", match swapRes {
+        SwitchSwapped { screenA: 10, screenB: 20, workspaceA: 1, workspaceB: 0 } -> true,
+        _ -> false,
+    })?;
+    assertTrue("after swap: 10 -> 1, 20 -> 0, focused 10",
+        optEqBy(vwWorkspaceForScreen(eng, 10), Some(1), eqInt)
+        && optEqBy(vwWorkspaceForScreen(eng, 20), Some(0), eqInt)
+        && optEqBy(vwFocusedScreen(eng), Some(10), eqInt))?;
+
+    // Idempotent switch on already focused screen 10 to ws 1
+    assertTrue("vw idempotent switch", match vwSwitchWorkspaceOnScreen(eng, Some(10), 1, eqStr) { SwitchNoOp -> true, _ -> false })?;
+
+    // Switch focus to screen 20's current workspace (ws 0) without swapping
+    assertTrue("vw focus screen only", match vwSwitchWorkspaceOnScreen(eng, Some(20), 0, eqStr) {
+        SwitchFocusScreen { targetScreenId: 20, targetWorkspace: 0 } -> true,
+        _ -> false,
+    })?;
+    assertTrue("focused screen is now 20", optEqBy(vwFocusedScreen(eng), Some(20), eqInt))?;
+
+    // Hotplug add screen 30: ws 2 has window "C", ws 3 & 4 are empty => prefers empty ws 3!
+    let chAdd = vwSyncScreens(eng, [10, 20, 30], Nil, None);
+    assertTrue("hotplug add 30 picks empty ws 3", chAdd && optEqBy(vwWorkspaceForScreen(eng, 30), Some(3), eqInt))?;
+
+    // Hotplug disconnect focused screen 20 => ws 0 hidden (window "A" preserved!), focus falls back to 10
+    let chRem = vwSyncScreens(eng, [10, 30], Nil, None);
+    assertTrue("hotplug remove 20 falls back focus to 10", chRem && optEqBy(vwFocusedScreen(eng), Some(10), eqInt))?;
+    assertTrue("ws 0 window A preserved after disconnect", vwWindowCount(eng, 0) == 1)?;
+    assertTrue("ws 0 is now inactive", listEqualsBy(vwInactiveWindows(eng), ["A", "C"], eqStr))?;
+
+    // Shrink workspaceCount below connected screen count => bijection strictly maintained
+    let engSmall = vwNew(3, 0.5, 1);
+    let _ = vwSyncScreens(engSmall, [10, 20, 30], Nil, None);
+    vwResizeCount(engSmall, 2, eqStr);
+    assertTrue("shrink keeps at most 2 mapped screens with distinct ws",
+        listLen(vwScreenWorkspaces(engSmall)) == 2
+        && optEqBy(vwWorkspaceForScreen(engSmall, 10), Some(0), eqInt)
+        && optEqBy(vwWorkspaceForScreen(engSmall, 20), Some(1), eqInt)
+        && (match vwWorkspaceForScreen(engSmall, 30) { None -> true, Some(_) -> false }))?;
+
+    // Legacy JSON without screenWorkspaces parses cleanly; new JSON round-trips screenWorkspaces
+    let legacyJson = "{\"activeWorkspace\":2,\"layouts\":[],\"workspaceWindowIDs\":[],\"focusedWindowIDByWorkspace\":{},\"floatingWindowIDs\":[],\"savedFramesByWindowID\":{}}";
+    match persistedSessionFromJson(legacyJson) {
+        Some(ls) -> assertTrue("legacy session defaults screenWorkspaces empty",
+            ls.activeWorkspace == 2 && listLen(ls.screenWorkspaces) == 0 && (match ls.focusedScreenId { None -> true, Some(_) -> false }))?,
+        None -> assertTrue("legacy session parse failed", false)?,
+    };
+    let sNew = PersistedWorkspaceSession {
+        activeWorkspace: 1,
+        layouts: Nil,
+        workspaceWindowIds: Nil,
+        focusedWindowIdByWorkspace: Nil,
+        floatingWindowIds: Nil,
+        savedFramesByWindowId: Nil,
+        screenWorkspaces: [("10", 1), ("20", 0)],
+        focusedScreenId: Some(10),
+    };
+    match persistedSessionFromJson(persistedSessionToJson(sNew)) {
+        Some(rt) -> assertTrue("multi-monitor session json roundtrip",
+            rt == sNew && listLen(sessionScreenWorkspaces(rt)) == 2)?,
+        None -> assertTrue("multi-monitor session roundtrip failed", false)?,
+    };
+
+    // 2. End-to-end ManagerCore dual-monitor workflow
+    let scrA = ScreenSpec {
+        id: 10,
+        fullFrame: rectNew(0.0, 0.0, 1440.0, 900.0),
+        visibleFrame: rectNew(0.0, 25.0, 1440.0, 875.0),
+    };
+    let scrB = ScreenSpec {
+        id: 20,
+        fullFrame: rectNew(1440.0, 0.0, 1920.0, 1080.0),
+        visibleFrame: rectNew(1440.0, 25.0, 1920.0, 1055.0),
+    };
+    let dualScreens = [scrA, scrB];
+    let dualFull = [scrA.fullFrame, scrB.fullFrame];
+
+    let d = defaultConfig();
+    let cfg = Configuration {
+        modifiers: d.modifiers, workspaceMode: "virtual", workspaceCount: 5,
+        masterRatio: 0.5, ratioStep: d.ratioStep, masterCount: 1,
+        outerGap: 0.0, innerGap: 0.0, ignoreApps: d.ignoreApps,
+        appWorkspaces: d.appWorkspaces, floatWindows: d.floatWindows, statusFormat: d.statusFormat,
+        statusTemplate: d.statusTemplate, statusShowIcon: d.statusShowIcon,
+        workspaceCurrent: d.workspaceCurrent, workspaceOther: d.workspaceOther,
+        statusFonts: d.statusFonts, statusFontSize: d.statusFontSize, statusCommands: d.statusCommands,
+        spaceLabels: d.spaceLabels, workspaceIcons: d.workspaceIcons,
+        statusTextFile: d.statusTextFile, statusStateFile: d.statusStateFile,
+    };
+    let mgr = managerCoreNew(cfg, None);
+
+    // W1 & W3 start on scrA, W2 starts on scrB
+    let w1 = CandidateWindow { key: 1, pid: 1001, bundleId: Some("com.apple.Terminal"), windowId: Some(101), title: "term-1", frame: rectNew(50.0, 50.0, 600.0, 400.0), isResizable: true };
+    let w3 = CandidateWindow { key: 3, pid: 1003, bundleId: Some("com.apple.TextEdit"), windowId: Some(103), title: "note-1", frame: rectNew(200.0, 100.0, 600.0, 400.0), isResizable: true };
+    let w2 = CandidateWindow { key: 2, pid: 1002, bundleId: Some("com.apple.Safari"), windowId: Some(102), title: "web-1", frame: rectNew(1600.0, 100.0, 800.0, 600.0), isResizable: true };
+
+    let out0 = managerCoreRefresh(mgr, false, 10.0, dualScreens, [w1, w3, w2], Nil, [101, 103, 102], [101, 103, 102], Nil, true, Some(1), false);
+    assertTrue("dual seed all 3 windows visible", listLen(out0.activeWindowKeys) == 3)?;
+    // W1 & W3 tiled side-by-side on scrA (720 each), W2 tiled full on scrB (1920x1055)
+    assertTrue("dual seed W1 tiled on scrA", optEqBy(frameForKey(out0.windowFrames, 1), Some(rectNew(0.0, 25.0, 720.0, 875.0)), (a, b) -> a == b))?;
+    assertTrue("dual seed W3 tiled on scrA", optEqBy(frameForKey(out0.windowFrames, 3), Some(rectNew(720.0, 25.0, 720.0, 875.0)), (a, b) -> a == b))?;
+    assertTrue("dual seed W2 tiled on scrB", optEqBy(frameForKey(out0.windowFrames, 2), Some(rectNew(1440.0, 25.0, 1920.0, 1055.0)), (a, b) -> a == b))?;
+
+    // Per-workspace independent layout: cycle scrA (ws 0) to Mirror while scrB (ws 1) stays Tall
+    let km = managerCoreHandleKeyWithPointer(mgr, kvkSpace(), false, 11.0, true, Some(1), Nil, Some(10));
+    assertTrue("scrA ws0 -> Mirror", km.layoutName == "Mirror")?;
+    assertTrue("scrA W1 mirror top half", optEqBy(frameForKey(km.windowFrames, 1), Some(rectNew(0.0, 25.0, 1440.0, 437.0)), (a, b) -> a == b))?;
+    assertTrue("scrB W2 unchanged", optEqBy(frameForKey(km.windowFrames, 2), Some(rectNew(1440.0, 25.0, 1920.0, 1055.0)), (a, b) -> a == b))?;
+
+    // Cycle scrA (ws 0) back to Tall (Mirror -> Full -> Tall)
+    let _ = managerCoreHandleKeyWithPointer(mgr, kvkSpace(), false, 11.1, true, Some(1), Nil, Some(10));
+    let _ = managerCoreHandleKeyWithPointer(mgr, kvkSpace(), false, 11.2, true, Some(1), Nil, Some(10));
+
+    // Cross-screen SWAP: focused on scrA (ws 0), switch to ws 1 (currently on scrB)!
+    let swapOut = managerCoreSwitchWorkspaceOnScreen(mgr, 1, 12.0, true, Some(1), Nil, None, Some(10));
+    assertTrue("swap activeWorkspace is 1", swapOut.activeWorkspace == 1)?;
+    assertTrue("swap keeps all 3 windows visible (none parked)", listLen(swapOut.activeWindowKeys) == 3)?;
+    // W2 (ws 1) is now tiled on scrA (1440x875), W1 & W3 (ws 0) are now tiled on scrB (960x1055 each)!
+    assertTrue("after swap W2 tiled on scrA", optEqBy(frameForKey(swapOut.windowFrames, 2), Some(rectNew(0.0, 25.0, 1440.0, 875.0)), (a, b) -> a == b))?;
+    assertTrue("after swap W1 tiled on scrB", optEqBy(frameForKey(swapOut.windowFrames, 1), Some(rectNew(1440.0, 25.0, 960.0, 1055.0)), (a, b) -> a == b))?;
+    assertTrue("after swap W3 tiled on scrB", optEqBy(frameForKey(swapOut.windowFrames, 3), Some(rectNew(2400.0, 25.0, 960.0, 1055.0)), (a, b) -> a == b))?;
+    assertTrue("after swap focus stays on scrA's ws1 (W2)", listAny(swapOut.effects, (e) -> match e {
+        EffFocus { key, pid } -> key == 2 && pid == 1002,
+        _ -> false,
+    }))?;
+    let snapSwap = managerCoreStatusSnapshot(mgr, 12.1, Some(2));
+    assertTrue("snapshot focusedScreenId is scrA (10)", optEqBy(snapSwap.focusedScreenId, Some(10), eqInt))?;
+    assertTrue("snapshot ws0 is visible but not current, ws1 is current & visible",
+        match (listNthOpt(snapSwap.virtualSpaceEntries, 0), listNthOpt(snapSwap.virtualSpaceEntries, 1), listNthOpt(snapSwap.virtualSpaceEntries, 2)) {
+            (Some(e0), Some(e1), Some(e2)) -> !e0.isCurrent && e0.isVisible && e1.isCurrent && e1.isVisible && !e2.isCurrent && !e2.isVisible,
+            _ -> false,
+        })?;
+
+    // Idempotent switch to ws 1 again while already focused on scrA (W2 frontmost) => ZERO effects!
+    let idemOut = managerCoreSwitchWorkspaceOnScreen(mgr, 1, 13.0, true, Some(2), Nil, None, Some(10));
+    assertTrue("idempotent switch emits zero effects", listLen(idemOut.effects) == 0 && !idemOut.statusChanged)?;
+
+    // Float W2 on scrA, then swap scrA <-> scrB => floating W2 relocates cleanly inside scrB!
+    let _ = managerCoreHandleKeyWithPointer(mgr, kvkAnsiT(), false, 14.0, true, Some(2), Nil, Some(10));
+    let swapFloat = managerCoreSwitchWorkspaceOnScreen(mgr, 0, 15.0, true, Some(2), Nil, None, Some(10));
+    match frameForKey(swapFloat.windowFrames, 2) {
+        Some(f2) -> assertTrue("floating W2 relocated onto scrB on swap",
+            f2.x >= scrB.visibleFrame.x && f2.x + f2.w <= scrB.visibleFrame.x + scrB.visibleFrame.w
+            && f2.y >= scrB.visibleFrame.y && f2.y + f2.h <= scrB.visibleFrame.y + scrB.visibleFrame.h)?,
+        None -> assertTrue("floating W2 missing frame", false)?,
+    };
+    // Un-float W2 (focus scrB first via AX click — ZERO window move effects!)
+    let axClickB = managerCoreHandleAxFocus(mgr, 16.0, true, false, Some(2), Nil);
+    assertTrue("AX click on scrB shifts focus to ws1 with ZERO window effects",
+        axClickB.activeWorkspace == 1 && axClickB.statusChanged && listLen(axClickB.effects) == 0)?;
+    let _ = managerCoreHandleKeyWithPointer(mgr, kvkAnsiT(), false, 17.0, true, Some(2), Nil, Some(20));
+
+    // Move W1 (currently on scrA ws 0) directly to ws 1 (visible on scrB)!
+    // First click W1 on scrA, then move W1 -> ws 1
+    let _ = managerCoreHandleAxFocus(mgr, 18.0, true, false, Some(1), Nil);
+    let moveVis = managerCoreMoveWindowToWorkspaceWithPointer(mgr, 1, 19.0, true, Some(1), Nil, Some(10));
+    assertTrue("move to other visible monitor keeps all 3 windows visible", listLen(moveVis.activeWindowKeys) == 3)?;
+    // W3 now occupies full scrA; W1 & W2 share scrB (960 each)!
+    assertTrue("after cross-monitor move W3 full scrA", optEqBy(frameForKey(moveVis.windowFrames, 3), Some(rectNew(0.0, 25.0, 1440.0, 875.0)), (a, b) -> a == b))?;
+    assertTrue("after cross-monitor move W1 on scrB left", optEqBy(frameForKey(moveVis.windowFrames, 1), Some(rectNew(1440.0, 25.0, 960.0, 1055.0)), (a, b) -> a == b))?;
+    assertTrue("after cross-monitor move W2 on scrB right", optEqBy(frameForKey(moveVis.windowFrames, 2), Some(rectNew(2400.0, 25.0, 960.0, 1055.0)), (a, b) -> a == b))?;
+    assertTrue("after cross-monitor move focus stays on scrA (W3)", listAny(moveVis.effects, (e) -> match e {
+        EffFocus { key, pid } -> key == 3 && pid == 1003,
+        _ -> false,
+    }))?;
+
+    // Move W3 from scrA (ws 0) to HIDDEN ws 2 => W3 parks safely without spilling onto scrA OR scrB!
+    let moveHid = managerCoreMoveWindowToWorkspaceWithPointer(mgr, 2, 20.0, true, Some(3), Nil, Some(10));
+    assertTrue("move to hidden ws leaves 2 visible windows", listLen(moveHid.activeWindowKeys) == 2)?;
+    match frameForKey(moveHid.windowFrames, 3) {
+        Some(p3) -> {
+            assertTrue("parked W3 is parked across all screens", isParkedWindowFrameAcrossScreens(p3, dualFull))?;
+            assertTrue("parked W3 does NOT spill onto scrB", !rectIntersects(scrB.fullFrame, p3))?
+        },
+        None -> assertTrue("parked W3 frame missing", false)?,
+    };
+    assertTrue("empty source ws relinquishes focus", listAny(moveHid.effects, (e) -> match e {
+        EffRelinquishFocus -> true,
+        _ -> false,
+    }))?;
+
+    // Cross-screen keyboard focus (`]`): from empty scrA to scrB (focuses W1 on scrB)
+    let cyc = managerCoreHandleKeyWithPointer(mgr, kvkAnsiRightBracket(), false, 21.0, true, None, Nil, Some(10));
+    assertTrue("Mod+] cycles focus to scrB (ws 1)", cyc.activeWorkspace == 1 && listAny(cyc.effects, (e) -> match e {
+        EffFocus { key, pid } -> key == 1 && pid == 1001,
+        _ -> false,
+    }))?;
+
+    // Cross-screen throw (`Shift+]`) from scrB (ws 1: [W1, W2]) sends W1 back to scrA (ws 0)!
+    let throwAdj = managerCoreHandleKeyWithPointer(mgr, kvkAnsiRightBracket(), true, 22.0, true, Some(1), Nil, Some(20));
+    assertTrue("Mod+Shift+] throws W1 onto scrA", optEqBy(frameForKey(throwAdj.windowFrames, 1), Some(rectNew(0.0, 25.0, 1440.0, 875.0)), (a, b) -> a == b))?;
+    assertTrue("Mod+Shift+] leaves W2 full on scrB", optEqBy(frameForKey(throwAdj.windowFrames, 2), Some(rectNew(1440.0, 25.0, 1920.0, 1055.0)), (a, b) -> a == b))?;
+    // Move W1 back to ws 1 (past programmatic focus window) so scrA is empty again for the empty-workspace swap & pointer tests
+    let _ = managerCoreMoveWindowToWorkspaceWithPointer(mgr, 1, 23.0, true, Some(1), Nil, Some(10));
+
+    // Swap when focused scrA has EMPTY ws 0 and scrB has OCCUPIED ws 1 => W1, W2 move onto scrA; scrB gets empty ws 0
+    let swapEmptyToOcc = managerCoreSwitchWorkspaceOnScreen(mgr, 1, 24.0, true, None, Nil, Some(10), Some(10));
+    assertTrue("empty<->occupied swap moves W1 onto scrA",
+        match frameForKey(swapEmptyToOcc.windowFrames, 1) {
+            Some(r) -> r.x >= 0.0 && r.x + r.w <= 1440.0,
+            None -> false,
+        })?;
+    assertTrue("empty<->occupied swap focuses W1 on scrA", listAny(swapEmptyToOcc.effects, (e) -> match e {
+        EffFocus { key, pid } -> key == 1 && pid == 1001,
+        _ -> false,
+    }))?;
+    // Swap back: focused scrA (ws 1, occupied) -> ws 0 (empty on scrB) => W1, W2 move back to scrB, scrA relinquishes focus
+    let swapOccToEmpty = managerCoreSwitchWorkspaceOnScreen(mgr, 0, 25.0, true, Some(1), Nil, Some(10), Some(10));
+    assertTrue("occupied<->empty swap moves W1 back to scrB",
+        match frameForKey(swapOccToEmpty.windowFrames, 1) {
+            Some(r) -> r.x >= 1440.0 && r.x + r.w <= 3360.0,
+            None -> false,
+        })?;
+    assertTrue("occupied<->empty swap relinquishes focus on empty scrA", listAny(swapOccToEmpty.effects, (e) -> match e {
+        EffRelinquishFocus -> true,
+        _ -> false,
+    }))?;
+
+    // Pointer-screen fallback when both screens are empty: switch scrB to empty ws 3, then with no frontmost window and pointer on scrA switch to ws 2 => switches scrA!
+    let _ = managerCoreSwitchWorkspaceOnScreen(mgr, 3, 26.0, true, Some(1), Nil, Some(20), Some(20));
+    let ptrSw = managerCoreSwitchWorkspaceOnScreen(mgr, 2, 27.0, true, None, Nil, None, Some(10));
+    assertTrue("pointer fallback switches scrA to ws 2 (W3 tiled on scrA)",
+        ptrSw.activeWorkspace == 2 && optEqBy(frameForKey(ptrSw.windowFrames, 3), Some(rectNew(0.0, 25.0, 1440.0, 875.0)), (a, b) -> a == b))?;
+
+    // 3. Hotplug Connect + Re-park Spill Protection + Hotplug Disconnect
+    let mgrHot = managerCoreNew(cfg, None);
+    let h1 = CandidateWindow { key: 11, pid: 2001, bundleId: Some("com.apple.Terminal"), windowId: Some(201), title: "h1", frame: rectNew(0.0, 25.0, 1440.0, 875.0), isResizable: true };
+    let h2 = CandidateWindow { key: 12, pid: 2002, bundleId: Some("com.apple.Safari"), windowId: Some(202), title: "h2", frame: rectNew(0.0, 25.0, 720.0, 875.0), isResizable: true };
+    let _ = managerCoreRefresh(mgrHot, false, 30.0, [scrA], [h1, h2], Nil, [201, 202], [201, 202], Nil, true, Some(11), false);
+    // Move h2 to hidden ws 1 while single-screen: h2 parks at scrA's right edge (1439, 899)!
+    let mvSingle = managerCoreMoveWindowToWorkspace(mgrHot, 1, 31.0, true, Some(12), Nil);
+    let parkedOnSingle = match frameForKey(mvSingle.windowFrames, 12) { Some(r) -> r, None -> rectNew(0.0, 0.0, 0.0, 0.0) };
+    assertTrue("single-screen parks h2 at scrA right edge x=1439", abs(parkedOnSingle.x - 1439.0) < 1.0)?;
+
+    // Now HOTPLUG scrB [1440..3360] to the RIGHT of scrA!
+    // h2 at x=1439 now spills onto scrB! Talus MUST assign scrB to empty ws 2 AND re-park h2 off scrB!
+    let h1Cur = CandidateWindow { key: 11, pid: 2001, bundleId: Some("com.apple.Terminal"), windowId: Some(201), title: "h1", frame: rectNew(0.0, 25.0, 1440.0, 875.0), isResizable: true };
+    let h2Cur = CandidateWindow { key: 12, pid: 2002, bundleId: Some("com.apple.Safari"), windowId: Some(202), title: "h2", frame: parkedOnSingle, isResizable: true };
+    let hotAdd = managerCoreRefresh(mgrHot, false, 32.0, dualScreens, [h1Cur, h2Cur], Nil, [201, 202], [201, 202], Nil, true, Some(11), false);
+    match frameForKey(hotAdd.windowFrames, 12) {
+        Some(reparked) -> {
+            assertTrue("hotplug add re-parks h2 safely off BOTH screens", isParkedWindowFrameAcrossScreens(reparked, dualFull))?;
+            assertTrue("hotplug add eliminates spill onto newly connected scrB", !rectIntersects(scrB.fullFrame, reparked))?
+        },
+        None -> assertTrue("reparked h2 frame missing", false)?,
+    };
+
+    // Switch scrB to ws 1 (bringing h2 onto scrB), then UNPLUG scrB while focused on scrB!
+    let onB = managerCoreSwitchWorkspaceOnScreen(mgrHot, 1, 33.0, true, Some(11), Nil, Some(20), Some(20));
+    assertTrue("h2 tiled on scrB", optEqBy(frameForKey(onB.windowFrames, 12), Some(rectNew(1440.0, 25.0, 1920.0, 1055.0)), (a, b) -> a == b))?;
+    let h2OnB = CandidateWindow { key: 12, pid: 2002, bundleId: Some("com.apple.Safari"), windowId: Some(202), title: "h2", frame: rectNew(1440.0, 25.0, 1920.0, 1055.0), isResizable: true };
+    // Unplug scrB even while h2 still momentarily reports scrB's old off-screen coords!
+    let hotRem = managerCoreRefresh(mgrHot, false, 34.0, [scrA], [h1Cur, h2OnB], Nil, [201, 202], [201, 202], Nil, true, Some(12), false);
+    assertTrue("hotplug disconnect falls back to scrA ws 0", hotRem.activeWorkspace == 0 && listEqualsBy(hotRem.activeWindowKeys, [11], eqI64))?;
+    match frameForKey(hotRem.windowFrames, 12) {
+        Some(p12) -> assertTrue("disconnected scrB window safely parked on scrA", isParkedWindowFrame(p12, scrA.fullFrame))?,
+        None -> assertTrue("disconnected window h2 must NOT be lost!", false)?,
+    };
+    // Switching scrA to ws 1 recovers h2 cleanly onto scrA.visibleFrame!
+    let recover = managerCoreSwitchWorkspace(mgrHot, 1, 35.0, true, Some(11), Nil);
+    assertTrue("recovered h2 tiled cleanly on scrA",
+        recover.activeWorkspace == 1 && optEqBy(frameForKey(recover.windowFrames, 12), Some(rectNew(0.0, 25.0, 1440.0, 875.0)), (a, b) -> a == b))?;
+    Ok(())
+}
+
 def runSuite(): Result Void String = {
     testLayout()?;
     printLn("  [PASS] layout & area conservation");
@@ -446,6 +777,8 @@ def runSuite(): Result Void String = {
     printLn("  [PASS] status markup, hit-testing & sys.proc status commands");
     testManagerCore()?;
     printLn("  [PASS] ManagerCore state machine, focus guards & keybindings");
+    testMultiMonitor()?;
+    printLn("  [PASS] Multi-monitor bijection, cross-screen swap, move, focus & hotplug");
     Ok(())
 }
 

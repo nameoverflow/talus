@@ -582,6 +582,33 @@ pub def renderConfiguredStatus(
             }
         };
 
+        // Subtle flat hairline underline for workspaces visible on another (unfocused) monitor
+        let cvr = cell workspaceRegions;
+        while (match @cvr { Nil -> false, _ -> true }) {
+            match @cvr {
+                Cons(reg, rrest) -> {
+                    let isVisOther = listAny(segments, (s: SegmentMetrics) ->
+                        optEqBy(s.part.workspaceIndex, Some(reg.index), eqInt) && s.part.isVisibleOther
+                    );
+                    if (isVisOther) {
+                        let hasOwnChrome = listAny(segments, (s: SegmentMetrics) ->
+                            optEqBy(s.part.workspaceIndex, Some(reg.index), eqInt)
+                                && ((match styleBg(s.part.style) { Some(_) -> true, None -> false })
+                                    || (match styleBox(s.part.style) { Some(_) -> true, None -> false }))
+                        );
+                        if (!hasOwnChrome) {
+                            let barInset = minFloat(3.5, reg.rect.w * 0.18);
+                            let barW = maxFloat(4.0, reg.rect.w - barInset * 2.0);
+                            nsColorSetFill(nsColorWithAlpha(defaultInk, if (dark) 0.55 else 0.45));
+                            nsDrawRoundedRectFill(reg.rect.x + barInset, 0.75, barW, 1.5, 0.75)
+                        } else ()
+                    } else ();
+                    cvr <- rrest
+                },
+                Nil -> (),
+            }
+        };
+
         // 1. Draw unified background pills and <box> chrome per run
         let crd = cellNew(runs);
         while (match cellGet(crd) { Nil -> false, _ -> true }) {

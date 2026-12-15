@@ -15,7 +15,7 @@ use layout.{
     insetArea, tallLayoutWithGaps, mirrorTallLayoutWithGaps,
     centeredFrame, centeredOrigin
 }
-use screen_geometry.{isParkedWindowFrame, parkedWindowOrigin}
+use screen_geometry.{isParkedWindowFrame, isParkedWindowFrameAcrossScreens, parkedWindowOrigin}
 use session_writer.{
     SessionWriter, sessionWriterNew, sessionWriterFailed,
     sessionWriterSubmit, sessionWriterFlush, sessionWriterStop
@@ -23,21 +23,27 @@ use session_writer.{
 use status_markup.{SpaceEntry}
 use virtual_workspaces.{
     WorkspaceLayoutState, PersistedWindowRect, PersistedWorkspaceSession,
-    VirtualWorkspaceEngine, buildPersistedSession, sessionFocusedByWs,
-    sessionSavedFrames, loadPersistedSessionFromPath,
-    vwNew, vwCount, vwActive, vwStacks, vwLayouts, vwStackAt, vwActiveLayout,
-    vwSetActiveLayout, vwActiveWindows, vwInactiveWindows, vwAllWindows,
-    vwActiveFocused, vwWorkspaceContaining, vwWindowCount,
+    SwitchOutcome, SwitchNoOp, SwitchFocusScreen, SwitchReplaced, SwitchSwapped,
+    ExternalFocusOutcome, ExtFocusIgnored, ExtFocusVisibleScreen, ExtFocusBroughtHidden,
+    VirtualWorkspaceEngine, buildPersistedSessionWithScreens, sessionFocusedByWs,
+    sessionSavedFrames, sessionScreenWorkspaces, loadPersistedSessionFromPath,
+    vwNew, vwCount, vwActive, vwStacks, vwLayouts, vwScreenWorkspaces, vwFocusedScreen,
+    vwWorkspaceForScreen, vwScreenForWorkspace, vwVisibleWorkspaces, vwIsWorkspaceVisible,
+    vwStackAt, vwLayoutAt, vwSetLayoutAt, vwActiveLayout,
+    vwSetActiveLayout, vwActiveWindows, vwVisibleWindows, vwInactiveWindows, vwAllWindows,
+    vwFocusedFor, vwActiveFocused, vwWorkspaceContaining, vwWindowCount,
     vwRestoreLayoutsAndActive, vwSeedFromCurrentDesktop, vwUpdateDefaults,
-    vwResizeCount, vwReconcile, vwSwitchTo, vwMoveWindow,
-    vwHandleExternalFocus, vwSetActiveFocus, vwReplaceActiveStack
+    vwResizeCount, vwSyncScreens, vwFocusScreen, vwReconcile,
+    vwSwitchWorkspaceOnScreen, vwSwitchTo, vwMoveWindow,
+    vwHandleExternalFocusMulti, vwHandleExternalFocus,
+    vwSetFocusFor, vwSetActiveFocus, vwReplaceStack, vwReplaceActiveStack
 }
 use window_history.{mergeHistory, orderUsingHistory}
 use util.{
     optEqBy,
-    minInt, maxInt, minFloat, maxFloat,
+    minInt, maxInt, minFloat, maxFloat, clampFloat, roundFloat,
     listContainsBy, listIndexOfBy, listFindBy, listNthOpt, listSwapIndices,
-    listReplaceAt, listInsertAt, listRemoveAt, listSortBy, listUniqueBy
+    listReplaceAt, listInsertAt, listRemoveAt, listSortBy, listUniqueBy, listEqualsBy
 }
 
 pub def kvkAnsiA(): Int = 0x00
@@ -49,6 +55,8 @@ pub def kvkAnsiP(): Int = 0x23
 pub def kvkAnsiT(): Int = 0x11
 pub def kvkAnsiComma(): Int = 0x2B
 pub def kvkAnsiPeriod(): Int = 0x2F
+pub def kvkAnsiLeftBracket(): Int = 0x21
+pub def kvkAnsiRightBracket(): Int = 0x1E
 pub def kvkReturn(): Int = 0x24
 pub def kvkSpace(): Int = 0x31
 
@@ -114,6 +122,7 @@ pub data ManagerStatusSnapshot {
     windowCount: Int,
     focusedWindowKey: Option Int64,
     focusedScreenId: Option Int,
+    screenWorkspaces: List (Int, Int),
     virtualSpaceEntries: List SpaceEntry,
 }
 
@@ -202,6 +211,8 @@ pub data ManagerCore {
     persistedFocusedByWs: Cell (List (Int, Int)),
     persistedFloatingIds: Cell (List Int),
     persistedSavedFrames: Cell (List (Int, Rect)),
+    restoredScreenWorkspaces: Cell (List (Int, Int)),
+    restoredFocusedScreenId: Cell (Option Int),
     lastSavedSession: Cell (Option PersistedWorkspaceSession),
     sessionWriter: Option SessionWriter,
 
@@ -219,6 +230,8 @@ pub data ManagerCore {
     outerGap: Cell Float,
     innerGap: Cell Float,
     lastFocused: Cell (Option Int64),
+    lastFocusedScreenId: Cell (Option Int),
+    lastPointerScreenId: Cell (Option Int),
 }
 
 pub def managerCoreNew(cfg: Configuration, sessionFilePath: Option String): ManagerCore = {
@@ -247,23 +260,27 @@ pub def managerCoreNew(cfg: Configuration, sessionFilePath: Option String): Mana
         lastWorkspaceByWid: cellNew(Nil),
         persistedWindowRank: cellNew(Nil),
         persistedFocusedByWs: cellNew(Nil),
-        persistedFloatingIds: cellNew(Nil),
-        persistedSavedFrames: cellNew(Nil),
-        lastSavedSession: cellNew(None),
+        persistedFloatingIds: cell Nil,
+        persistedSavedFrames: cell Nil,
+        restoredScreenWorkspaces: cell Nil,
+        restoredFocusedScreenId: cell None,
+        lastSavedSession: cell None,
         sessionWriter: writer,
-        nativeRatio: cellNew(cfg.masterRatio),
-        nativeMasters: cellNew(cfg.masterCount),
-        nativeLayoutMode: cellNew(0),
-        geometryGeneration: cellNew(intToI64(0)),
-        paused: cellNew(false),
-        ignoredApps: cellNew(cfg.ignoreApps),
-        appWorkspaces: cellNew(cfg.appWorkspaces),
-        floatWindows: cellNew(cfg.floatWindows),
-        spaceLabels: cellNew(cfg.spaceLabels),
-        ratioStep: cellNew(cfg.ratioStep),
-        outerGap: cellNew(cfg.outerGap),
-        innerGap: cellNew(cfg.innerGap),
-        lastFocused: cellNew(None),
+        nativeRatio: cell cfg.masterRatio,
+        nativeMasters: cell cfg.masterCount,
+        nativeLayoutMode: cell 0,
+        geometryGeneration: cell 0,
+        paused: cell false,
+        ignoredApps: cell cfg.ignoreApps,
+        appWorkspaces: cell cfg.appWorkspaces,
+        floatWindows: cell cfg.floatWindows,
+        spaceLabels: cell cfg.spaceLabels,
+        ratioStep: cell cfg.ratioStep,
+        outerGap: cell cfg.outerGap,
+        innerGap: cell cfg.innerGap,
+        lastFocused: cell None,
+        lastFocusedScreenId: cell None,
+        lastPointerScreenId: cell None,
     };
     if (cfg.workspaceMode == "virtual") loadPersistedSessionIfAvailable(core) else ();
     core
@@ -383,6 +400,8 @@ def loadPersistedSessionIfAvailable(core: ManagerCore): Void = {
                     (wid, Rect { x: pr.x, y: pr.y, w: pr.width, h: pr.height })
                 });
                 cellSet(core.persistedSavedFrames, frames);
+                core.restoredScreenWorkspaces <- sessionScreenWorkspaces(restored);
+                core.restoredFocusedScreenId <- restored.focusedScreenId;
                 cellSet(core.lastSavedSession, Some(restored))
             },
         },
@@ -522,13 +541,15 @@ pub def managerCoreRecordSessionState(core: ManagerCore): Void =
                         Nil -> (),
                     }
                 };
-                let snap = buildPersistedSession(
+                let snap = buildPersistedSessionWithScreens(
                     vwActive(core.virtualEngine),
                     vwLayouts(core.virtualEngine),
                     wsWindowIds,
                     listRev(cellGet(focusRev)),
                     listRev(cellGet(floatRev)),
-                    listRev(cellGet(framesRev))
+                    listRev(cellGet(framesRev)),
+                    vwScreenWorkspaces(core.virtualEngine),
+                    vwFocusedScreen(core.virtualEngine)
                 );
                 let unchanged = match cellGet(core.lastSavedSession) {
                     Some(prev) -> prev == snap,
@@ -541,12 +562,92 @@ pub def managerCoreRecordSessionState(core: ManagerCore): Void =
         }
     }
 
+def screensEqual(a: List ScreenSpec, b: List ScreenSpec): Bool =
+    listEqualsBy(a, b, (s1: ScreenSpec, s2: ScreenSpec) ->
+        s1.id == s2.id && s1.visibleFrame == s2.visibleFrame && s1.fullFrame == s2.fullFrame
+    )
+
+def screenForIdExact(core: ManagerCore, screenId: Int): Option ScreenSpec =
+    listFindBy(@core.lastScreens, (s: ScreenSpec) -> s.id == screenId)
+
 def screenForId(core: ManagerCore, screenId: Int): Option ScreenSpec = {
-    let scrs = cellGet(core.lastScreens);
+    let scrs = @core.lastScreens;
     match listFindBy(scrs, (s: ScreenSpec) -> s.id == screenId) {
         Some(s) -> Some(s),
         None -> match scrs { Cons(h, _) -> Some(h), Nil -> None },
     }
+}
+
+def bestScreenForFrame(screens: List ScreenSpec, frame: Rect): Option ScreenSpec = {
+    let best: Cell (Option (ScreenSpec, Float)) = cell None;
+    let cs = cell screens;
+    while (match @cs { Nil -> false, _ -> true }) {
+        match @cs {
+            Cons(s, r) -> {
+                let area = rectIntersectionArea(s.fullFrame, frame);
+                match @best {
+                    None -> best <- Some((s, area)),
+                    Some((_, ba)) -> if (area > ba) best <- Some((s, area)) else (),
+                };
+                cs <- r
+            },
+            Nil -> (),
+        }
+    };
+    match @best { Some((s, _)) -> Some(s), None -> None }
+}
+
+def bestIntersectingScreen(screens: List ScreenSpec, frame: Rect): Option ScreenSpec =
+    match bestScreenForFrame(screens, frame) {
+        Some(s) if (rectIntersectionArea(s.fullFrame, frame) > 0.0) -> Some(s),
+        _ -> None,
+    }
+
+def frameBelongsToScreen(screens: List ScreenSpec, frame: Rect, screenId: Int): Bool =
+    match bestIntersectingScreen(screens, frame) {
+        Some(s) -> s.id == screenId,
+        None -> false,
+    }
+
+/// Translate and clamp a floating/fixed-size window frame onto `targetVis` when
+/// its workspace moves or swaps to a different monitor (or its previous monitor disconnects).
+def adaptFloatingFrameToScreen(
+    frame: Rect,
+    prevScreenOpt: Option ScreenSpec,
+    targetVis: Rect,
+    resizable: Bool
+): Rect = {
+    let tw = if (resizable) minFloat(maxFloat(frame.w, 240.0), targetVis.w * 0.95) else frame.w;
+    let th = if (resizable) minFloat(maxFloat(frame.h, 180.0), targetVis.h * 0.95) else frame.h;
+    match prevScreenOpt {
+        Some(prevScr) if (prevScr.visibleFrame.w > 0.0 && prevScr.visibleFrame.h > 0.0) -> {
+            let pv = prevScr.visibleFrame;
+            let maxPrevDx = maxFloat(1.0, pv.w - frame.w);
+            let maxPrevDy = maxFloat(1.0, pv.h - frame.h);
+            let rx = clampFloat((frame.x - pv.x) / maxPrevDx, 0.0, 1.0);
+            let ry = clampFloat((frame.y - pv.y) / maxPrevDy, 0.0, 1.0);
+            let maxTgtDx = maxFloat(0.0, targetVis.w - tw);
+            let maxTgtDy = maxFloat(0.0, targetVis.h - th);
+            let nx = targetVis.x + roundFloat(rx * maxTgtDx);
+            let ny = targetVis.y + roundFloat(ry * maxTgtDy);
+            Rect { x: nx, y: ny, w: tw, h: th }
+        },
+        _ ->
+            if (resizable) centeredFrame(tw, th, targetVis)
+            else {
+                let (ox, oy) = centeredOrigin(tw, th, targetVis);
+                Rect { x: ox, y: oy, w: tw, h: th }
+            },
+    }
+}
+
+def orderedScreenIdsSpatially(screens: List ScreenSpec): List Int = {
+    let sorted = listSortBy(screens, (a: ScreenSpec, b: ScreenSpec) ->
+        if (a.fullFrame.x != b.fullFrame.x) a.fullFrame.x < b.fullFrame.x
+        else if (a.fullFrame.y != b.fullFrame.y) a.fullFrame.y < b.fullFrame.y
+        else a.id <= b.id
+    );
+    listMap(sorted, (s: ScreenSpec) -> s.id)
 }
 
 def updateWinFrame(w: TrackedWindow, rect: Rect): TrackedWindow = TrackedWindow {
@@ -554,17 +655,22 @@ def updateWinFrame(w: TrackedWindow, rect: Rect): TrackedWindow = TrackedWindow 
     title: w.title, screenId: w.screenId, isResizable: w.isResizable, frame: rect,
 }
 
+def updateWinScreen(w: TrackedWindow, sid: Int): TrackedWindow = TrackedWindow {
+    key: w.key, pid: w.pid, bundleId: w.bundleId, windowId: w.windowId,
+    title: w.title, screenId: sid, isResizable: w.isResizable, frame: w.frame,
+}
+
 def updateLiveFrames(core: ManagerCore, liveFrames: List (Int64, Rect)): Void = {
-    let cl = cellNew(liveFrames);
-    while (match cellGet(cl) { Nil -> false, _ -> true }) {
-        match cellGet(cl) {
+    let cl = cell liveFrames;
+    while (match @cl { Nil -> false, _ -> true }) {
+        match @cl {
             Cons((k, rect), r) -> {
-                match mapGetI64(cellGet(core.windowByKey), k) {
-                    Some(w) -> cellSet(core.windowByKey, mapSetI64(cellGet(core.windowByKey), k, updateWinFrame(w, rect))),
+                match mapGetI64(@core.windowByKey, k) {
+                    Some(w) -> core.windowByKey <- mapSetI64(@core.windowByKey, k, updateWinFrame(w, rect)),
                     None -> (),
                 };
-                cellSet(core.windows, listMap(cellGet(core.windows), (w: TrackedWindow) -> if (w.key == k) updateWinFrame(w, rect) else w));
-                cellSet(cl, r)
+                core.windows <- listMap(@core.windows, (w: TrackedWindow) -> if (w.key == k) updateWinFrame(w, rect) else w);
+                cl <- r
             },
             Nil -> (),
         }
@@ -578,104 +684,229 @@ pub def managerCoreRestoreAllParked(
 ): ManagerActionOutput = {
     updateLiveFrames(core, liveFrames);
     if (!trusted) {
-        cellSet(core.parkedKeys, Nil);
+        core.parkedKeys <- Nil;
         makeOutput(core, Nil, true, None, None)
     } else {
-        let keysCell: Cell (List Int64) = cellNew(cellGet(core.parkedKeys));
-        let cw = cellNew(cellGet(core.windowByKey));
-        while (match cellGet(cw) { Nil -> false, _ -> true }) {
-            match cellGet(cw) {
+        let screens = @core.lastScreens;
+        let allFullRects = listMap(screens, (s: ScreenSpec) -> s.fullFrame);
+        let keysCell: Cell (List Int64) = cell @core.parkedKeys;
+        let cw = cell @core.windowByKey;
+        while (match @cw { Nil -> false, _ -> true }) {
+            match @cw {
                 Cons((key, win), r) -> {
-                    match screenForId(core, win.screenId) {
-                        Some(scr) if (isParkedWindowFrame(win.frame, scr.fullFrame) && !setHasI64(cellGet(keysCell), key)) ->
-                            cellSet(keysCell, Cons(key, cellGet(keysCell))),
-                        _ -> (),
-                    };
-                    cellSet(cw, r)
+                    if (isParkedWindowFrameAcrossScreens(win.frame, allFullRects) && !setHasI64(@keysCell, key)) {
+                        keysCell <- Cons(key, @keysCell)
+                    } else ();
+                    cw <- r
                 },
                 Nil -> (),
             }
         };
-        let sortedKeys = listSortBy(cellGet(keysCell), (a, b) -> a <= b);
-        let effRev: Cell (List WindowEffect) = cellNew(Nil);
-        let ck = cellNew(sortedKeys);
-        while (match cellGet(ck) { Nil -> false, _ -> true }) {
-            match cellGet(ck) {
+        let sortedKeys = listSortBy(@keysCell, (a, b) -> a <= b);
+        let effRev: Cell (List WindowEffect) = cell Nil;
+        let ck = cell sortedKeys;
+        while (match @ck { Nil -> false, _ -> true }) {
+            match @ck {
                 Cons(key, r) -> {
-                    let winOpt = mapGetI64(cellGet(core.windowByKey), key);
+                    let winOpt = mapGetI64(@core.windowByKey, key);
                     let screenId = match winOpt {
                         Some(w) -> w.screenId,
-                        None -> match mapGetI64(cellGet(core.homeScreens), key) { Some(id) -> id, None -> 0 },
+                        None -> match mapGetI64(@core.homeScreens, key) { Some(id) -> id, None -> 0 },
                     };
                     let resizable = match winOpt { Some(w) -> w.isResizable, None -> true };
-                    match mapGetI64(cellGet(core.savedFrames), key) {
-                        Some(saved) ->
-                            if (resizable) cellSet(effRev, Cons(EffSetFrame { key: key, rect: saved }, cellGet(effRev)))
-                            else cellSet(effRev, Cons(EffSetPosition { key: key, x: saved.x, y: saved.y }, cellGet(effRev))),
-                        None -> match (winOpt, screenForId(core, screenId)) {
+                    let targetScrOpt = screenForId(core, screenId);
+                    match mapGetI64(@core.savedFrames, key) {
+                        Some(saved) -> {
+                            let validOnSomeScreen = (match bestIntersectingScreen(screens, saved) { Some(_) -> true, None -> false })
+                                && !isParkedWindowFrameAcrossScreens(saved, allFullRects);
+                            let finalRect =
+                                if (validOnSomeScreen) saved
+                                else match targetScrOpt {
+                                    Some(scr) -> adaptFloatingFrameToScreen(saved, None, scr.visibleFrame, resizable),
+                                    None -> saved,
+                                };
+                            if (resizable) effRev <- Cons(EffSetFrame { key: key, rect: finalRect }, @effRev)
+                            else effRev <- Cons(EffSetPosition { key: key, x: finalRect.x, y: finalRect.y }, @effRev)
+                        },
+                        None -> match (winOpt, targetScrOpt) {
                             (Some(w), Some(scr)) ->
                                 if (resizable) {
                                     let rect = centeredFrame(w.frame.w, w.frame.h, scr.visibleFrame);
-                                    cellSet(effRev, Cons(EffSetFrame { key: key, rect: rect }, cellGet(effRev)))
+                                    effRev <- Cons(EffSetFrame { key: key, rect: rect }, @effRev)
                                 } else {
                                     let (ox, oy) = centeredOrigin(w.frame.w, w.frame.h, scr.visibleFrame);
-                                    cellSet(effRev, Cons(EffSetPosition { key: key, x: ox, y: oy }, cellGet(effRev)))
+                                    effRev <- Cons(EffSetPosition { key: key, x: ox, y: oy }, @effRev)
                                 },
                             _ -> (),
                         },
                     };
-                    cellSet(ck, r)
+                    ck <- r
                 },
                 Nil -> (),
             }
         };
-        cellSet(core.parkedKeys, Nil);
-        makeOutput(core, listRev(cellGet(effRev)), true, None, None)
+        core.parkedKeys <- Nil;
+        makeOutput(core, listRev(@effRev), true, None, None)
     }
 }
+
+def isScreenMapped(core: ManagerCore, sid: Int): Bool =
+    if (managerCoreIsVirtual(core)) {
+        match vwScreenWorkspaces(core.virtualEngine) {
+            Nil -> match screenForIdExact(core, sid) { Some(_) -> true, None -> false },
+            _ -> match vwWorkspaceForScreen(core.virtualEngine, sid) { Some(_) -> true, None -> false },
+        }
+    } else match screenForIdExact(core, sid) { Some(_) -> true, None -> false }
+
+/// Resolve the currently focused physical screen ID using:
+/// 1. Programmatic focus in flight (if still visible)
+/// 2. Current frontmost visible window's screen
+/// 3. Pointer screen if no current screen is valid or pointer moved to another screen
+/// 4. Existing focused screen, fallback to pointer screen, then primary screen.
+pub def managerCoreResolveFocusedScreen(
+    core: ManagerCore,
+    now: Float,
+    frontmostKey: Option Int64,
+    pointerScreenId: Option Int
+): Option Int = {
+    let wins = @core.windows;
+    let fromProg =
+        if (now < @core.programmaticFocusUntil) {
+            match @core.programmaticFocusKey {
+                Some(pk) -> match listFindBy(wins, (w: TrackedWindow) -> w.key == pk) {
+                    Some(w) if (isScreenMapped(core, w.screenId)) -> Some(w.screenId),
+                    _ -> None,
+                },
+                None -> None,
+            }
+        } else None;
+    let fromFront = match fromProg {
+        Some(sid) -> Some(sid),
+        None -> match frontmostKey {
+            Some(fk) -> match listFindBy(wins, (w: TrackedWindow) -> w.key == fk) {
+                Some(w) if (isScreenMapped(core, w.screenId)) -> Some(w.screenId),
+                _ -> None,
+            },
+            None -> None,
+        },
+    };
+    let ptrValid = match pointerScreenId {
+        Some(psid) if (isScreenMapped(core, psid)) -> Some(psid),
+        _ -> None,
+    };
+    let resolved = match fromFront {
+        Some(sid) -> Some(sid),
+        None -> {
+            let curFocused =
+                if (managerCoreIsVirtual(core)) vwFocusedScreen(core.virtualEngine)
+                else @core.lastFocusedScreenId;
+            let curValid = match curFocused {
+                Some(csid) if (isScreenMapped(core, csid)) -> Some(csid),
+                _ -> None,
+            };
+            let ptrChanged = match ptrValid {
+                Some(psid) -> !optEqBy(@core.lastPointerScreenId, Some(psid), eqInt),
+                None -> false,
+            };
+            match (curValid, ptrValid) {
+                (Some(csid), Some(psid)) -> if (ptrChanged) Some(psid) else Some(csid),
+                (None, Some(psid)) -> Some(psid),
+                (Some(csid), None) -> Some(csid),
+                (None, None) ->
+                    if (managerCoreIsVirtual(core)) {
+                        match vwScreenWorkspaces(core.virtualEngine) {
+                            Cons((s0, _), _) -> Some(s0),
+                            Nil -> match @core.lastScreens { Cons(s0, _) -> Some(s0.id), Nil -> None },
+                        }
+                    } else match @core.lastScreens { Cons(s0, _) -> Some(s0.id), Nil -> None },
+            }
+        },
+    };
+    match ptrValid {
+        Some(psid) -> core.lastPointerScreenId <- Some(psid),
+        None -> (),
+    };
+    match resolved {
+        Some(sid) -> {
+            core.lastFocusedScreenId <- Some(sid);
+            if (managerCoreIsVirtual(core)) {
+                let _ = vwFocusScreen(core.virtualEngine, sid);
+                ()
+            } else ()
+        },
+        None -> (),
+    };
+    resolved
+}
+
+/// Record a deliberate pointer click on `pointerScreenId` (e.g., clicking empty desktop on another display).
+/// Returns `true` if the focused screen changed so the status bar should refresh.
+pub def managerCoreNotePointerScreen(core: ManagerCore, pointerScreenId: Option Int): Bool =
+    match pointerScreenId {
+        Some(psid) if (isScreenMapped(core, psid)) -> {
+            core.lastPointerScreenId <- Some(psid);
+            let prev = if (managerCoreIsVirtual(core)) vwFocusedScreen(core.virtualEngine) else @core.lastFocusedScreenId;
+            core.lastFocusedScreenId <- Some(psid);
+            if (managerCoreIsVirtual(core)) {
+                let _ = vwFocusScreen(core.virtualEngine, psid);
+                ()
+            } else ();
+            !optEqBy(prev, Some(psid), eqInt)
+        },
+        _ -> false,
+    }
 
 pub def managerCoreRememberFocus(core: ManagerCore, now: Float, frontmostKey: Option Int64): Void =
     match frontmostKey {
         None -> (),
         Some(fk) ->
-            if (!listAny(cellGet(core.windows), (w: TrackedWindow) -> w.key == fk)) ()
-            else {
-                let blocked =
-                    if (now < cellGet(core.programmaticFocusUntil)) {
-                        match cellGet(core.programmaticFocusKey) {
-                            Some(target) ->
-                                if (fk == target) {
-                                    cellSet(core.programmaticFocusUntil, 0.0);
-                                    cellSet(core.suppressExternalFocusUntil, 0.0);
-                                    false
-                                } else true,
-                            None -> false,
-                        }
-                    } else false;
-                if (!blocked) {
-                    cellSet(core.lastFocused, Some(fk));
-                    if (managerCoreIsVirtual(core)) vwSetActiveFocus(core.virtualEngine, Some(fk), eqI64) else ()
-                } else ()
+            match listFindBy(@core.windows, (w: TrackedWindow) -> w.key == fk) {
+                None -> (),
+                Some(win) -> {
+                    let blocked =
+                        if (now < @core.programmaticFocusUntil) {
+                            match @core.programmaticFocusKey {
+                                Some(target) ->
+                                    if (fk == target) {
+                                        core.programmaticFocusUntil <- 0.0;
+                                        core.suppressExternalFocusUntil <- 0.0;
+                                        false
+                                    } else true,
+                                None -> false,
+                            }
+                        } else false;
+                    if (!blocked) {
+                        core.lastFocused <- Some(fk);
+                        core.lastFocusedScreenId <- Some(win.screenId);
+                        if (managerCoreIsVirtual(core)) {
+                            let _ = vwFocusScreen(core.virtualEngine, win.screenId);
+                            match vwWorkspaceContaining(core.virtualEngine, fk, eqI64) {
+                                Some(ws) -> vwSetFocusFor(core.virtualEngine, ws, Some(fk), eqI64),
+                                None -> vwSetActiveFocus(core.virtualEngine, Some(fk), eqI64),
+                            }
+                        } else ()
+                    } else ()
+                },
             },
     }
 
 pub def managerCoreBeginFocusDelivery(core: ManagerCore, now: Float, keyOpt: Option Int64): Void = {
-    cellSet(core.programmaticFocusKey, keyOpt);
-    cellSet(core.programmaticFocusUntil, match keyOpt { Some(_) -> now + 0.45, None -> 0.0 });
-    cellSet(core.suppressExternalFocusUntil, now + 0.45)
+    core.programmaticFocusKey <- keyOpt;
+    core.programmaticFocusUntil <- match keyOpt { Some(_) -> now + 0.45, None -> 0.0 };
+    core.suppressExternalFocusUntil <- now + 0.45
 }
 
 pub def managerCoreCancelFocusDelivery(core: ManagerCore): Void = {
-    cellSet(core.programmaticFocusKey, None);
-    cellSet(core.programmaticFocusUntil, 0.0);
-    cellSet(core.suppressExternalFocusUntil, 0.0)
+    core.programmaticFocusKey <- None;
+    core.programmaticFocusUntil <- 0.0;
+    core.suppressExternalFocusUntil <- 0.0
 }
 
 pub def managerCoreFocusedIndex(core: ManagerCore, now: Float, frontmostKey: Option Int64): Option Int = {
-    let wins = cellGet(core.windows);
+    let wins = @core.windows;
     let fromProg =
-        if (now < cellGet(core.programmaticFocusUntil)) {
-            match cellGet(core.programmaticFocusKey) {
+        if (now < @core.programmaticFocusUntil) {
+            match @core.programmaticFocusKey {
                 Some(target) -> listIndexOfBy(wins, (w: TrackedWindow) -> w.key == target),
                 None -> None,
             }
@@ -702,109 +933,135 @@ pub def managerCoreFocusedIndex(core: ManagerCore, now: Float, frontmostKey: Opt
 }
 
 def emitFocus(core: ManagerCore, w: TrackedWindow, now: Float, effRev: Cell (List WindowEffect)): Void = {
-    cellSet(core.lastFocused, Some(w.key));
-    cellSet(core.programmaticFocusKey, Some(w.key));
+    core.lastFocused <- Some(w.key);
+    core.lastFocusedScreenId <- Some(w.screenId);
+    core.programmaticFocusKey <- Some(w.key);
     let deadline = now + 0.45;
-    cellSet(core.programmaticFocusUntil, deadline);
-    if (deadline > cellGet(core.suppressExternalFocusUntil)) {
-        cellSet(core.suppressExternalFocusUntil, deadline)
+    core.programmaticFocusUntil <- deadline;
+    if (deadline > @core.suppressExternalFocusUntil) {
+        core.suppressExternalFocusUntil <- deadline
     } else ();
-    if (managerCoreIsVirtual(core)) vwSetActiveFocus(core.virtualEngine, Some(w.key), eqI64) else ();
-    cellSet(effRev, Cons(EffFocus { key: w.key, pid: w.pid }, cellGet(effRev)))
+    if (managerCoreIsVirtual(core)) {
+        let _ = vwFocusScreen(core.virtualEngine, w.screenId);
+        match vwWorkspaceContaining(core.virtualEngine, w.key, eqI64) {
+            Some(ws) -> vwSetFocusFor(core.virtualEngine, ws, Some(w.key), eqI64),
+            None -> vwSetActiveFocus(core.virtualEngine, Some(w.key), eqI64),
+        }
+    } else ();
+    effRev <- Cons(EffFocus { key: w.key, pid: w.pid }, @effRev)
 }
 
 def emitRelinquishFocus(core: ManagerCore, effRev: Cell (List WindowEffect)): Void = {
-    cellSet(core.lastFocused, None);
-    cellSet(core.programmaticFocusKey, None);
-    cellSet(core.programmaticFocusUntil, 0.0);
-    cellSet(effRev, Cons(EffRelinquishFocus, cellGet(effRev)))
+    core.lastFocused <- None;
+    core.programmaticFocusKey <- None;
+    core.programmaticFocusUntil <- 0.0;
+    effRev <- Cons(EffRelinquishFocus, @effRev)
 }
 
 def setWindowFrameInMap(core: ManagerCore, key: Int64, rect: Rect): Void =
-    match mapGetI64(cellGet(core.windowByKey), key) {
-        Some(w) -> cellSet(core.windowByKey, mapSetI64(cellGet(core.windowByKey), key, updateWinFrame(w, rect))),
+    match mapGetI64(@core.windowByKey, key) {
+        Some(w) -> core.windowByKey <- mapSetI64(@core.windowByKey, key, updateWinFrame(w, rect)),
         None -> (),
     }
 
 def setWindowPosInMap(core: ManagerCore, key: Int64, x: Float, y: Float): Void =
-    match mapGetI64(cellGet(core.windowByKey), key) {
+    match mapGetI64(@core.windowByKey, key) {
         Some(w) -> {
             let nr = Rect { x: x, y: y, w: w.frame.w, h: w.frame.h };
-            cellSet(core.windowByKey, mapSetI64(cellGet(core.windowByKey), key, updateWinFrame(w, nr)))
+            core.windowByKey <- mapSetI64(@core.windowByKey, key, updateWinFrame(w, nr))
         },
         None -> (),
     }
 
 pub def managerCoreTile(core: ManagerCore, now: Float, frontmostKey: Option Int64, effRev: Cell (List WindowEffect)): Void = {
-    cellSet(core.geometryGeneration, cellGet(core.geometryGeneration) + intToI64(1));
-    let screens = cellGet(core.lastScreens);
-    let mode = managerCoreLayoutMode(core);
-    let ratio = managerCoreRatio(core);
-    let masters = managerCoreMasters(core);
+    core.geometryGeneration <- @core.geometryGeneration + 1;
+    let screens = @core.lastScreens;
+    let allFullRects = listMap(screens, (s: ScreenSpec) -> s.fullFrame);
 
-    // 1. Unpark floating / fixed-size windows on the active workspace
+    // 1. Unpark and relocate floating / fixed-size windows on ALL visible workspaces
     if (managerCoreIsVirtual(core)) {
-        let ca = cellNew(cellGet(core.windows));
-        while (match cellGet(ca) { Nil -> false, _ -> true }) {
-            match cellGet(ca) {
+        let ca = cell @core.windows;
+        while (match @ca { Nil -> false, _ -> true }) {
+            match @ca {
                 Cons(w, r) -> {
                     if (managerCoreIsFloating(core, w)) {
                         match screenForId(core, w.screenId) {
-                            Some(scr) if (setHasI64(cellGet(core.parkedKeys), w.key) || isParkedWindowFrame(w.frame, scr.fullFrame)) -> {
-                                if (w.isResizable) {
-                                    let restored = match mapGetI64(cellGet(core.savedFrames), w.key) {
-                                        Some(sf) -> sf,
-                                        None -> centeredFrame(w.frame.w, w.frame.h, scr.visibleFrame),
+                            Some(scr) -> {
+                                let isParked = setHasI64(@core.parkedKeys, w.key)
+                                    || isParkedWindowFrameAcrossScreens(w.frame, allFullRects);
+                                let wrongScreen = !frameBelongsToScreen(screens, w.frame, scr.id);
+                                if (isParked || wrongScreen) {
+                                    let savedOpt = mapGetI64(@core.savedFrames, w.key);
+                                    let targetRect = match savedOpt {
+                                        Some(sf) if (frameBelongsToScreen(screens, sf, scr.id)
+                                            && !isParkedWindowFrameAcrossScreens(sf, allFullRects)) -> sf,
+                                        _ -> {
+                                            let base = match savedOpt { Some(sf) -> sf, None -> w.frame };
+                                            let prevScr =
+                                                if (isParkedWindowFrameAcrossScreens(base, allFullRects)) None
+                                                else bestIntersectingScreen(screens, base);
+                                            let adapted = adaptFloatingFrameToScreen(base, prevScr, scr.visibleFrame, w.isResizable);
+                                            core.savedFrames <- mapSetI64(@core.savedFrames, w.key, adapted);
+                                            adapted
+                                        },
                                     };
-                                    cellSet(effRev, Cons(EffSetFrame { key: w.key, rect: restored }, cellGet(effRev)));
-                                    setWindowFrameInMap(core, w.key, restored)
-                                } else {
-                                    let (ox, oy) = match mapGetI64(cellGet(core.savedFrames), w.key) {
-                                        Some(sf) -> (sf.x, sf.y),
-                                        None -> centeredOrigin(w.frame.w, w.frame.h, scr.visibleFrame),
+                                    core.homeScreens <- mapSetI64(@core.homeScreens, w.key, scr.id);
+                                    if (w.isResizable) {
+                                        effRev <- Cons(EffSetFrame { key: w.key, rect: targetRect }, @effRev);
+                                        setWindowFrameInMap(core, w.key, targetRect)
+                                    } else {
+                                        effRev <- Cons(EffSetPosition { key: w.key, x: targetRect.x, y: targetRect.y }, @effRev);
+                                        setWindowPosInMap(core, w.key, targetRect.x, targetRect.y)
                                     };
-                                    cellSet(effRev, Cons(EffSetPosition { key: w.key, x: ox, y: oy }, cellGet(effRev)));
-                                    setWindowPosInMap(core, w.key, ox, oy)
-                                };
-                                cellSet(core.parkedKeys, setRemI64(cellGet(core.parkedKeys), w.key))
+                                    core.parkedKeys <- setRemI64(@core.parkedKeys, w.key)
+                                } else ()
                             },
-                            _ -> (),
+                            None -> (),
                         }
                     } else ();
-                    cellSet(ca, r)
+                    ca <- r
                 },
                 Nil -> (),
             }
         }
     } else ();
 
-    // 2. Tile resizable non-floating windows per display
+    // 2. Tile resizable non-floating windows per display using each screen's workspace layout
     let currentFocused = match managerCoreFocusedIndex(core, now, frontmostKey) {
-        Some(idx) -> listNthOpt(cellGet(core.windows), idx),
+        Some(idx) -> listNthOpt(@core.windows, idx),
         None -> None,
     };
-    let cs = cellNew(screens);
-    while (match cellGet(cs) { Nil -> false, _ -> true }) {
-        match cellGet(cs) {
+    let cs = cell screens;
+    while (match @cs { Nil -> false, _ -> true }) {
+        match @cs {
             Cons(scr, sr) -> {
-                let group = listFilter(cellGet(core.windows), (w: TrackedWindow) -> w.screenId == scr.id && !managerCoreIsFloating(core, w));
+                let (mode, ratio, masters) = if (managerCoreIsVirtual(core)) {
+                    let l = match vwWorkspaceForScreen(core.virtualEngine, scr.id) {
+                        Some(ws) -> vwLayoutAt(core.virtualEngine, ws),
+                        None -> vwActiveLayout(core.virtualEngine),
+                    };
+                    (l.layoutMode, l.ratio, l.masters)
+                } else {
+                    (@core.nativeLayoutMode, @core.nativeRatio, @core.nativeMasters)
+                };
+                let group = listFilter(@core.windows, (w: TrackedWindow) -> w.screenId == scr.id && !managerCoreIsFloating(core, w));
                 let gLen = listLen(group);
                 if (gLen > 0) {
                     let rect = scr.visibleFrame;
                     let rects = match mode {
-                        1 -> mirrorTallLayoutWithGaps(rect, gLen, masters, ratio, cellGet(core.outerGap), cellGet(core.innerGap)),
+                        1 -> mirrorTallLayoutWithGaps(rect, gLen, masters, ratio, @core.outerGap, @core.innerGap),
                         2 -> {
-                            let full = insetArea(rect, cellGet(core.outerGap));
+                            let full = insetArea(rect, @core.outerGap);
                             listMap(group, (_) -> full)
                         },
-                        _ -> tallLayoutWithGaps(rect, gLen, masters, ratio, cellGet(core.outerGap), cellGet(core.innerGap)),
+                        _ -> tallLayoutWithGaps(rect, gLen, masters, ratio, @core.outerGap, @core.innerGap),
                     };
-                    let cg = cellNew(group);
-                    let cr = cellNew(rects);
-                    while (match (cellGet(cg), cellGet(cr)) { (Cons(_, _), Cons(_, _)) -> true, _ -> false }) {
-                        match (cellGet(cg), cellGet(cr)) {
+                    let cg = cell group;
+                    let cr = cell rects;
+                    while (match (@cg, @cr) { (Cons(_, _), Cons(_, _)) -> true, _ -> false }) {
+                        match (@cg, @cr) {
                             (Cons(w, gr), Cons(targetRect, rr)) -> {
-                                let cur = match mapGetI64(cellGet(core.windowByKey), w.key) {
+                                let cur = match mapGetI64(@core.windowByKey, w.key) {
                                     Some(e) -> e.frame,
                                     None -> w.frame,
                                 };
@@ -813,12 +1070,13 @@ pub def managerCoreTile(core: ManagerCore, now: Float, frontmostKey: Option Int6
                                     && abs(cur.w - targetRect.w) < 1.0
                                     && abs(cur.h - targetRect.h) < 1.0;
                                 if (!same) {
-                                    cellSet(effRev, Cons(EffSetFrame { key: w.key, rect: targetRect }, cellGet(effRev)));
+                                    effRev <- Cons(EffSetFrame { key: w.key, rect: targetRect }, @effRev);
                                     setWindowFrameInMap(core, w.key, targetRect)
                                 } else ();
-                                cellSet(core.parkedKeys, setRemI64(cellGet(core.parkedKeys), w.key));
-                                cellSet(cg, gr);
-                                cellSet(cr, rr)
+                                core.homeScreens <- mapSetI64(@core.homeScreens, w.key, scr.id);
+                                core.parkedKeys <- setRemI64(@core.parkedKeys, w.key);
+                                cg <- gr;
+                                cr <- rr
                             },
                             _ -> (),
                         }
@@ -830,40 +1088,41 @@ pub def managerCoreTile(core: ManagerCore, now: Float, frontmostKey: Option Int6
                         }
                     } else ()
                 } else ();
-                cellSet(cs, sr)
+                cs <- sr
             },
             Nil -> (),
         }
     };
 
-    // 3. Park inactive virtual workspace windows at 1px corner
+    // 3. Park inactive (non-visible) virtual workspace windows at multi-monitor-safe 1px corner
     if (managerCoreIsVirtual(core)) {
-        let allFullRects = listMap(screens, (s: ScreenSpec) -> s.fullFrame);
-        let ci = cellNew(vwInactiveWindows(core.virtualEngine));
-        while (match cellGet(ci) { Nil -> false, _ -> true }) {
-            match cellGet(ci) {
+        let ci = cell vwInactiveWindows(core.virtualEngine);
+        while (match @ci { Nil -> false, _ -> true }) {
+            match @ci {
                 Cons(key, kr) -> {
-                    match mapGetI64(cellGet(core.windowByKey), key) {
+                    match mapGetI64(@core.windowByKey, key) {
                         Some(w) -> match screenForId(core, w.screenId) {
                             Some(scr) -> {
-                                if (!isParkedWindowFrame(w.frame, scr.fullFrame)) {
-                                    let shouldSave = !w.isResizable
-                                        || setHasI64(cellGet(core.floating), key)
-                                        || (match mapGetI64(cellGet(core.savedFrames), key) { None -> true, Some(_) -> false });
+                                if (!isParkedWindowFrameAcrossScreens(w.frame, allFullRects)) {
+                                    let alreadyMarkedParked = setHasI64(@core.parkedKeys, key);
+                                    let shouldSave = !alreadyMarkedParked
+                                        && (!w.isResizable
+                                            || setHasI64(@core.floating, key)
+                                            || (match mapGetI64(@core.savedFrames, key) { None -> true, Some(_) -> false }));
                                     if (shouldSave) {
-                                        cellSet(core.savedFrames, mapSetI64(cellGet(core.savedFrames), key, w.frame))
+                                        core.savedFrames <- mapSetI64(@core.savedFrames, key, w.frame)
                                     } else ();
                                     let (ox, oy) = parkedWindowOrigin(w.frame.w, w.frame.h, scr.fullFrame, allFullRects);
-                                    cellSet(effRev, Cons(EffSetPosition { key: key, x: ox, y: oy }, cellGet(effRev)));
+                                    effRev <- Cons(EffSetPosition { key: key, x: ox, y: oy }, @effRev);
                                     setWindowPosInMap(core, key, ox, oy)
                                 } else ();
-                                cellSet(core.parkedKeys, setAddI64(cellGet(core.parkedKeys), key))
+                                core.parkedKeys <- setAddI64(@core.parkedKeys, key)
                             },
                             None -> (),
                         },
                         None -> (),
                     };
-                    cellSet(ci, kr)
+                    ci <- kr
                 },
                 Nil -> (),
             }
@@ -950,23 +1209,45 @@ def makeOutput(
     }
 }
 
-def bestScreenForFrame(screens: List ScreenSpec, frame: Rect): Option ScreenSpec = {
-    let best: Cell (Option (ScreenSpec, Float)) = cellNew(None);
-    let cs = cellNew(screens);
-    while (match cellGet(cs) { Nil -> false, _ -> true }) {
-        match cellGet(cs) {
-            Cons(s, r) -> {
-                let area = rectIntersectionArea(s.fullFrame, frame);
-                match cellGet(best) {
-                    None -> cellSet(best, Some((s, area))),
-                    Some((_, ba)) -> if (area > ba) cellSet(best, Some((s, area))) else (),
+def activeTrackedFromEngine(core: ManagerCore): List TrackedWindow = {
+    let wMapCell = cell @core.windowByKey;
+    let rev: Cell (List TrackedWindow) = cell Nil;
+    let sw = vwScreenWorkspaces(core.virtualEngine);
+    let pairs = match sw {
+        Nil -> [(-1, vwActive(core.virtualEngine))],
+        xs -> xs,
+    };
+    let cp = cell pairs;
+    while (match @cp { Nil -> false, _ -> true }) {
+        match @cp {
+            Cons((sid, ws), pr) -> {
+                let ck = cell vwStackAt(core.virtualEngine, ws);
+                while (match @ck { Nil -> false, _ -> true }) {
+                    match @ck {
+                        Cons(k, kr) -> {
+                            match mapGetI64(@wMapCell, k) {
+                                Some(w) -> {
+                                    let updated = if (sid >= 0 && w.screenId != sid) updateWinScreen(w, sid) else w;
+                                    if (sid >= 0 && w.screenId != sid) {
+                                        wMapCell <- mapSetI64(@wMapCell, k, updated);
+                                        core.homeScreens <- mapSetI64(@core.homeScreens, k, sid)
+                                    } else ();
+                                    rev <- Cons(updated, @rev)
+                                },
+                                None -> (),
+                            };
+                            ck <- kr
+                        },
+                        Nil -> (),
+                    }
                 };
-                cellSet(cs, r)
+                cp <- pr
             },
             Nil -> (),
         }
     };
-    match cellGet(best) { Some((s, _)) -> Some(s), None -> None }
+    core.windowByKey <- @wMapCell;
+    listRev(@rev)
 }
 
 pub def managerCoreRefresh(
@@ -983,160 +1264,181 @@ pub def managerCoreRefresh(
     frontmostKey: Option Int64,
     traceEvents: Bool
 ): ManagerActionOutput =
-    if (cellGet(core.paused) || listLen(screens) == 0) {
+    if (@core.paused || listLen(screens) == 0) {
         makeOutput(core, Nil, true, None, None)
     } else {
-        cellSet(core.lastScreens, screens);
+        let prevScreens = @core.lastScreens;
+        let screensGeomChanged = !screensEqual(prevScreens, screens);
+        let prevFocusedScreen = vwFocusedScreen(core.virtualEngine);
+        core.lastScreens <- screens;
+        let allFullRects = listMap(screens, (s: ScreenSpec) -> s.fullFrame);
+        let screenIds = listMap(screens, (s: ScreenSpec) -> s.id);
+        let screensMappingChanged = if (managerCoreIsVirtual(core)) {
+            let restoredSW = @core.restoredScreenWorkspaces;
+            let restoredFocused = @core.restoredFocusedScreenId;
+            let ch = vwSyncScreens(core.virtualEngine, screenIds, restoredSW, restoredFocused);
+            core.restoredScreenWorkspaces <- Nil;
+            core.restoredFocusedScreenId <- None;
+            ch
+        } else false;
+        let focusedScreenDisconnected = match prevFocusedScreen {
+            Some(oldSid) -> !listAny(screens, (s: ScreenSpec) -> s.id == oldSid),
+            None -> false,
+        };
+
         if (listLen(allExistingCgWindowIds) > 0) {
             let keepWid = (wid: Int) -> setHasInt(allExistingCgWindowIds, wid);
-            cellSet(core.lastWorkspaceByWid, listFilter(cellGet(core.lastWorkspaceByWid), (p) -> { let (k, _) = p; keepWid(k) }));
-            cellSet(core.persistedWindowRank, listFilter(cellGet(core.persistedWindowRank), (p) -> { let (k, _) = p; keepWid(k) }));
-            cellSet(core.persistedFloatingIds, listFilter(cellGet(core.persistedFloatingIds), keepWid));
-            cellSet(core.persistedSavedFrames, listFilter(cellGet(core.persistedSavedFrames), (p) -> { let (k, _) = p; keepWid(k) }))
+            core.lastWorkspaceByWid <- listFilter(@core.lastWorkspaceByWid, (p) -> { let (k, _) = p; keepWid(k) });
+            core.persistedWindowRank <- listFilter(@core.persistedWindowRank, (p) -> { let (k, _) = p; keepWid(k) });
+            core.persistedFloatingIds <- listFilter(@core.persistedFloatingIds, keepWid);
+            core.persistedSavedFrames <- listFilter(@core.persistedSavedFrames, (p) -> { let (k, _) = p; keepWid(k) })
         } else ();
 
-        let effRev: Cell (List WindowEffect) = cellNew(Nil);
-        let foundRev: Cell (List TrackedWindow) = cellNew(Nil);
-        let nextMap: Cell (List (Int64, TrackedWindow)) = cellNew(Nil);
-        let newlyAutoFloated: Cell (List Int64) = cellNew(Nil);
+        let effRev: Cell (List WindowEffect) = cell Nil;
+        let foundRev: Cell (List TrackedWindow) = cell Nil;
+        let nextMap: Cell (List (Int64, TrackedWindow)) = cell Nil;
+        let newlyAutoFloated: Cell (List Int64) = cell Nil;
 
         // Carry forward windows from transient busy PIDs
-        let cp = cellNew(cellGet(core.windowByKey));
-        while (match cellGet(cp) { Nil -> false, _ -> true }) {
-            match cellGet(cp) {
+        let cp = cell @core.windowByKey;
+        while (match @cp { Nil -> false, _ -> true }) {
+            match @cp {
                 Cons((_, prevWin), r) -> {
                     if (setHasInt(busyPids, prevWin.pid)) {
                         match prevWin.windowId {
                             Some(wid) if (setHasInt(visibleWindowIds, wid)) -> {
-                                cellSet(foundRev, Cons(prevWin, cellGet(foundRev)));
-                                cellSet(nextMap, mapSetI64(cellGet(nextMap), prevWin.key, prevWin))
+                                foundRev <- Cons(prevWin, @foundRev);
+                                nextMap <- mapSetI64(@nextMap, prevWin.key, prevWin)
                             },
                             _ -> (),
                         }
                     } else ();
-                    cellSet(cp, r)
+                    cp <- r
                 },
                 Nil -> (),
             }
         };
 
-        let cc = cellNew(candidates);
-        while (match cellGet(cc) { Nil -> false, _ -> true }) {
-            match cellGet(cc) {
+        let cc = cell candidates;
+        while (match @cc { Nil -> false, _ -> true }) {
+            match @cc {
                 Cons(cand, rc) -> {
-                    let alreadyPresent = match mapGetI64(cellGet(nextMap), cand.key) { Some(_) -> true, None -> false };
+                    let alreadyPresent = match mapGetI64(@nextMap, cand.key) { Some(_) -> true, None -> false };
                     let ignored = match cand.bundleId {
-                        Some(b) -> listContainsBy(cellGet(core.ignoredApps), b, eqStr),
+                        Some(b) -> listContainsBy(@core.ignoredApps, b, eqStr),
                         None -> false,
                     };
                     let skipNonResizable = !managerCoreIsVirtual(core) && !cand.isResizable;
                     if (!alreadyPresent && !ignored && !skipNonResizable) {
-                        let fCell = cellNew(cand.frame);
-                        let homeMatch = match mapGetI64(cellGet(core.homeScreens), cand.key) {
+                        let fCell = cell cand.frame;
+                        let homeMatch = match mapGetI64(@core.homeScreens, cand.key) {
                             Some(homeId) -> match listFindBy(screens, (s: ScreenSpec) -> s.id == homeId) {
-                                Some(homeScr) if (isParkedWindowFrame(cellGet(fCell), homeScr.fullFrame)) -> Some(homeScr),
+                                Some(homeScr) if (setHasI64(@core.parkedKeys, cand.key) || isParkedWindowFrameAcrossScreens(@fCell, allFullRects)) -> Some(homeScr),
                                 _ -> None,
                             },
                             None -> None,
                         };
                         let scrOpt = match homeMatch {
                             Some(hs) -> Some(hs),
-                            None -> bestScreenForFrame(screens, cellGet(fCell)),
+                            None -> bestScreenForFrame(screens, @fCell),
                         };
                         match scrOpt {
-                            Some(screen) if (rectIntersects(screen.fullFrame, cellGet(fCell))) -> {
+                            Some(screen) if (managerCoreIsVirtual(core) || rectIntersects(screen.fullFrame, @fCell)) -> {
                                 match cand.windowId {
                                     Some(wid) -> {
-                                        match mapGetInt(cellGet(core.persistedSavedFrames), wid) {
+                                        match mapGetInt(@core.persistedSavedFrames, wid) {
                                             Some(pr) -> {
-                                                cellSet(core.persistedSavedFrames, mapRemInt(cellGet(core.persistedSavedFrames), wid));
-                                                match mapGetI64(cellGet(core.savedFrames), cand.key) {
-                                                    None -> cellSet(core.savedFrames, mapSetI64(cellGet(core.savedFrames), cand.key, pr)),
+                                                core.persistedSavedFrames <- mapRemInt(@core.persistedSavedFrames, wid);
+                                                match mapGetI64(@core.savedFrames, cand.key) {
+                                                    None -> core.savedFrames <- mapSetI64(@core.savedFrames, cand.key, pr),
                                                     Some(_) -> (),
                                                 }
                                             },
                                             None -> (),
                                         };
-                                        if (setHasInt(cellGet(core.persistedFloatingIds), wid)) {
-                                            cellSet(core.persistedFloatingIds, setRemInt(cellGet(core.persistedFloatingIds), wid));
-                                            cellSet(core.floating, setAddI64(cellGet(core.floating), cand.key));
+                                        if (setHasInt(@core.persistedFloatingIds, wid)) {
+                                            core.persistedFloatingIds <- setRemInt(@core.persistedFloatingIds, wid);
+                                            core.floating <- setAddI64(@core.floating, cand.key);
                                             if (!shouldAutoFloat(core, cand.bundleId, cand.title)) {
-                                                cellSet(core.userToggledFloatKeys, setAddI64(cellGet(core.userToggledFloatKeys), cand.key))
+                                                core.userToggledFloatKeys <- setAddI64(@core.userToggledFloatKeys, cand.key)
                                             } else {
-                                                cellSet(core.autoFloatedKeys, setAddI64(cellGet(core.autoFloatedKeys), cand.key))
+                                                core.autoFloatedKeys <- setAddI64(@core.autoFloatedKeys, cand.key)
                                             }
                                         } else ()
                                     },
                                     None -> (),
                                 };
 
-                                if (cand.isResizable && !setHasI64(cellGet(core.userToggledFloatKeys), cand.key)) {
+                                if (cand.isResizable && !setHasI64(@core.userToggledFloatKeys, cand.key)) {
                                     if (shouldAutoFloat(core, cand.bundleId, cand.title)) {
-                                        let wasFloating = setHasI64(cellGet(core.floating), cand.key);
-                                        cellSet(core.floating, setAddI64(cellGet(core.floating), cand.key));
-                                        cellSet(core.autoFloatedKeys, setAddI64(cellGet(core.autoFloatedKeys), cand.key));
-                                        let wasKnown = match mapGetI64(cellGet(core.windowByKey), cand.key) { Some(_) -> true, None -> false };
+                                        let wasFloating = setHasI64(@core.floating, cand.key);
+                                        core.floating <- setAddI64(@core.floating, cand.key);
+                                        core.autoFloatedKeys <- setAddI64(@core.autoFloatedKeys, cand.key);
+                                        let wasKnown = match mapGetI64(@core.windowByKey, cand.key) { Some(_) -> true, None -> false };
                                         if (!wasFloating && wasKnown) {
-                                            cellSet(newlyAutoFloated, Cons(cand.key, cellGet(newlyAutoFloated)))
+                                            newlyAutoFloated <- Cons(cand.key, @newlyAutoFloated)
                                         } else ()
-                                    } else if (setHasI64(cellGet(core.autoFloatedKeys), cand.key)) {
-                                        cellSet(core.floating, setRemI64(cellGet(core.floating), cand.key));
-                                        cellSet(core.autoFloatedKeys, setRemI64(cellGet(core.autoFloatedKeys), cand.key))
+                                    } else if (setHasI64(@core.autoFloatedKeys, cand.key)) {
+                                        core.floating <- setRemI64(@core.floating, cand.key);
+                                        core.autoFloatedKeys <- setRemI64(@core.autoFloatedKeys, cand.key)
                                     } else ()
                                 } else ();
 
-                                let fCur = cellGet(fCell);
-                                let parkedNow = isParkedWindowFrame(fCur, screen.fullFrame);
+                                let fCur = @fCell;
+                                let intersectsCurrent = rectIntersects(screen.fullFrame, fCur);
+                                let parkedNow = isParkedWindowFrameAcrossScreens(fCur, allFullRects);
                                 let belongsInactiveOnSeed =
-                                    if (managerCoreIsVirtual(core) && !cellGet(core.virtualSeeded)) {
+                                    if (managerCoreIsVirtual(core) && !@core.virtualSeeded) {
                                         let tWs = match cand.windowId {
-                                            Some(wid) -> match mapGetInt(cellGet(core.lastWorkspaceByWid), wid) {
+                                            Some(wid) -> match mapGetInt(@core.lastWorkspaceByWid, wid) {
                                                 Some(pw) -> Some(pw),
                                                 None -> assignedWorkspace(core, cand.bundleId),
                                             },
                                             None -> assignedWorkspace(core, cand.bundleId),
                                         };
                                         match tWs {
-                                            Some(ws) -> ws != vwActive(core.virtualEngine),
+                                            Some(ws) -> !vwIsWorkspaceVisible(core.virtualEngine, ws),
                                             None -> false,
                                         }
                                     } else false;
 
-                                if (parkedNow && !setHasI64(cellGet(core.parkedKeys), cand.key)) {
+                                if (parkedNow && !setHasI64(@core.parkedKeys, cand.key)) {
                                     if (belongsInactiveOnSeed) {
-                                        cellSet(core.homeScreens, mapSetI64(cellGet(core.homeScreens), cand.key, screen.id));
-                                        cellSet(core.parkedKeys, setAddI64(cellGet(core.parkedKeys), cand.key))
+                                        core.homeScreens <- mapSetI64(@core.homeScreens, cand.key, screen.id);
+                                        core.parkedKeys <- setAddI64(@core.parkedKeys, cand.key)
                                     } else if (cand.isResizable) {
-                                        let rescued = match mapGetI64(cellGet(core.savedFrames), cand.key) {
-                                            Some(sf) -> sf,
-                                            None -> centeredFrame(fCur.w, fCur.h, screen.visibleFrame),
+                                        let rescued = match mapGetI64(@core.savedFrames, cand.key) {
+                                            Some(sf) if (frameBelongsToScreen(screens, sf, screen.id)
+                                                && !isParkedWindowFrameAcrossScreens(sf, allFullRects)) -> sf,
+                                            _ -> centeredFrame(fCur.w, fCur.h, screen.visibleFrame),
                                         };
-                                        cellSet(effRev, Cons(EffSetFrame { key: cand.key, rect: rescued }, cellGet(effRev)));
-                                        cellSet(fCell, rescued)
+                                        effRev <- Cons(EffSetFrame { key: cand.key, rect: rescued }, @effRev);
+                                        fCell <- rescued
                                     } else {
-                                        let (ox, oy) = match mapGetI64(cellGet(core.savedFrames), cand.key) {
-                                            Some(sf) -> (sf.x, sf.y),
-                                            None -> centeredOrigin(fCur.w, fCur.h, screen.visibleFrame),
+                                        let (ox, oy) = match mapGetI64(@core.savedFrames, cand.key) {
+                                            Some(sf) if (frameBelongsToScreen(screens, sf, screen.id)
+                                                && !isParkedWindowFrameAcrossScreens(sf, allFullRects)) -> (sf.x, sf.y),
+                                            _ -> centeredOrigin(fCur.w, fCur.h, screen.visibleFrame),
                                         };
-                                        cellSet(effRev, Cons(EffSetPosition { key: cand.key, x: ox, y: oy }, cellGet(effRev)));
-                                        cellSet(fCell, Rect { x: ox, y: oy, w: fCur.w, h: fCur.h })
+                                        effRev <- Cons(EffSetPosition { key: cand.key, x: ox, y: oy }, @effRev);
+                                        fCell <- Rect { x: ox, y: oy, w: fCur.w, h: fCur.h }
                                     }
-                                } else if (!parkedNow) {
-                                    cellSet(core.homeScreens, mapSetI64(cellGet(core.homeScreens), cand.key, screen.id));
-                                    let noSaved = match mapGetI64(cellGet(core.savedFrames), cand.key) { None -> true, Some(_) -> false };
-                                    if (noSaved || setHasI64(cellGet(core.floating), cand.key) || !cand.isResizable) {
+                                } else if (!parkedNow && intersectsCurrent && !setHasI64(@core.parkedKeys, cand.key)) {
+                                    core.homeScreens <- mapSetI64(@core.homeScreens, cand.key, screen.id);
+                                    let noSaved = match mapGetI64(@core.savedFrames, cand.key) { None -> true, Some(_) -> false };
+                                    if (noSaved || setHasI64(@core.floating, cand.key) || !cand.isResizable) {
                                         let area = screen.visibleFrame;
-                                        let inset = insetArea(area, cellGet(core.outerGap));
+                                        let inset = insetArea(area, @core.outerGap);
                                         let matchesFullTiled =
                                             (abs(fCur.w - area.w) <= 4.0 && abs(fCur.h - area.h) <= 4.0)
                                             || (abs(fCur.w - inset.w) <= 4.0 && abs(fCur.h - inset.h) <= 4.0);
-                                        if (setHasI64(cellGet(newlyAutoFloated), cand.key) && matchesFullTiled) {
+                                        if (setHasI64(@newlyAutoFloated, cand.key) && matchesFullTiled) {
                                             let fb = centeredFrame(minFloat(area.w * 0.72, 960.0), minFloat(area.h * 0.76, 720.0), area);
-                                            cellSet(core.savedFrames, mapSetI64(cellGet(core.savedFrames), cand.key, fb));
-                                            cellSet(effRev, Cons(EffSetFrame { key: cand.key, rect: fb }, cellGet(effRev)));
-                                            cellSet(fCell, fb)
+                                            core.savedFrames <- mapSetI64(@core.savedFrames, cand.key, fb);
+                                            effRev <- Cons(EffSetFrame { key: cand.key, rect: fb }, @effRev);
+                                            fCell <- fb
                                         } else {
-                                            cellSet(core.savedFrames, mapSetI64(cellGet(core.savedFrames), cand.key, fCur))
+                                            core.savedFrames <- mapSetI64(@core.savedFrames, cand.key, fCur)
                                         }
                                     } else ()
                                 } else ();
@@ -1149,42 +1451,43 @@ pub def managerCoreRefresh(
                                     title: cand.title,
                                     screenId: screen.id,
                                     isResizable: cand.isResizable,
-                                    frame: cellGet(fCell),
+                                    frame: @fCell,
                                 };
-                                cellSet(foundRev, Cons(win, cellGet(foundRev)));
-                                cellSet(nextMap, mapSetI64(cellGet(nextMap), win.key, win))
+                                foundRev <- Cons(win, @foundRev);
+                                nextMap <- mapSetI64(@nextMap, win.key, win)
                             },
                             _ -> (),
                         }
                     } else ();
-                    cellSet(cc, rc)
+                    cc <- rc
                 },
                 Nil -> (),
             }
         };
 
-        let found = listRev(cellGet(foundRev));
-        let finalMap = cellGet(nextMap);
+        let found = listRev(@foundRev);
+        let finalMap = @nextMap;
 
         if (managerCoreIsVirtual(core)
             && listLen(found) == 0
             && eligibleVisibleWindowExists
-            && cellGet(core.virtualSeeded)
+            && @core.virtualSeeded
             && listLen(vwAllWindows(core.virtualEngine)) > 0) {
-            makeOutput(core, listRev(cellGet(effRev)), true, None, None)
+            makeOutput(core, listRev(@effRev), true, None, None)
         } else {
-            cellSet(core.windowByKey, finalMap);
+            core.windowByKey <- finalMap;
             if (managerCoreIsVirtual(core)) {
-                let effFront = if (now >= cellGet(core.suppressExternalFocusUntil)) frontmostKey else None;
+                if (focusedScreenDisconnected) core.suppressExternalFocusUntil <- now + 0.45 else ();
+                let effFront = if (focusedScreenDisconnected || now < @core.suppressExternalFocusUntil) None else frontmostKey;
                 let foundKeys = listMap(found, (w: TrackedWindow) -> w.key);
-                if (!cellGet(core.virtualSeeded) && (listLen(found) > 0 || !eligibleVisibleWindowExists)) {
-                    let orderedSeed = orderUsingHistory(foundKeys, cellGet(core.history), eqI64);
-                    let lastWsMap = cellGet(core.lastWorkspaceByWid);
-                    let appWsMap = cellGet(core.appWorkspaces);
+                if (!@core.virtualSeeded && (listLen(found) > 0 || !eligibleVisibleWindowExists)) {
+                    let orderedSeed = orderUsingHistory(foundKeys, @core.history, eqI64);
+                    let lastWsMap = @core.lastWorkspaceByWid;
+                    let appWsMap = @core.appWorkspaces;
                     let wsCount = vwCount(core.virtualEngine);
-                    let labels = cellGet(core.spaceLabels);
-                    let rankMap = cellGet(core.persistedWindowRank);
-                    let focusMap = cellGet(core.persistedFocusedByWs);
+                    let labels = @core.spaceLabels;
+                    let rankMap = @core.persistedWindowRank;
+                    let focusMap = @core.persistedFocusedByWs;
                     vwSeedFromCurrentDesktop(
                         core.virtualEngine,
                         orderedSeed,
@@ -1198,12 +1501,19 @@ pub def managerCoreRefresh(
                                 };
                                 match fromPrev {
                                     Some(pw) -> Some(pw),
-                                    None -> match win.bundleId {
-                                        Some(b) -> match lookupAppWorkspace(appWsMap, b) {
-                                            Some(tgt) -> resolveWorkspaceTarget(tgt, wsCount, labels),
+                                    None -> {
+                                        let fromApp = match win.bundleId {
+                                            Some(b) -> match lookupAppWorkspace(appWsMap, b) {
+                                                Some(tgt) -> resolveWorkspaceTarget(tgt, wsCount, labels),
+                                                None -> None,
+                                            },
                                             None -> None,
-                                        },
-                                        None -> None,
+                                        };
+                                        match fromApp {
+                                            Some(aws) -> Some(aws),
+                                            // On multi-monitor launch, keep unassigned windows on the screen they already occupy
+                                            None -> vwWorkspaceForScreen(core.virtualEngine, win.screenId),
+                                        }
                                     },
                                 }
                             },
@@ -1221,37 +1531,54 @@ pub def managerCoreRefresh(
                         },
                         eqI64
                     );
-                    cellSet(core.persistedWindowRank, Nil);
-                    cellSet(core.persistedFocusedByWs, Nil);
-                    cellSet(core.virtualSeeded, true)
+                    core.persistedWindowRank <- Nil;
+                    core.persistedFocusedByWs <- Nil;
+                    core.virtualSeeded <- true
                 } else ();
 
                 let switchedExt = match effFront {
-                    Some(fk) -> match vwHandleExternalFocus(core.virtualEngine, fk, eqI64) { Some(_) -> true, None -> false },
+                    Some(fk) -> match vwHandleExternalFocusMulti(core.virtualEngine, fk, eqI64) {
+                        ExtFocusBroughtHidden { screenId: _, workspace: _ } -> true,
+                        _ -> false,
+                    },
                     None -> false,
                 };
 
-                let lastWsMap = cellGet(core.lastWorkspaceByWid);
-                let appWsMap = cellGet(core.appWorkspaces);
+                let lastWsMap = @core.lastWorkspaceByWid;
+                let appWsMap = @core.appWorkspaces;
                 let wsCount = vwCount(core.virtualEngine);
-                let labels = cellGet(core.spaceLabels);
-                let floatingSet = cellGet(core.floating);
+                let labels = @core.spaceLabels;
+                let floatingSet = @core.floating;
                 let activeWs = vwActive(core.virtualEngine);
-                let activePidsRev: Cell (List Int) = cellNew(Nil);
-                let caw = cellNew(vwActiveWindows(core.virtualEngine));
-                while (match cellGet(caw) { Nil -> false, _ -> true }) {
-                    match cellGet(caw) {
-                        Cons(k, kr) -> {
-                            match mapGetI64(finalMap, k) {
-                                Some(w) -> cellSet(activePidsRev, setAddInt(cellGet(activePidsRev), w.pid)),
-                                None -> (),
+                // Map PID -> visible workspace (preferring focused workspace first, then any other visible workspace)
+                let visibleWsByPidRev: Cell (List (Int, Int)) = cell Nil;
+                let visWsOrder = Cons(activeWs, listFilter(vwVisibleWorkspaces(core.virtualEngine), (w) -> w != activeWs));
+                let cvw = cell visWsOrder;
+                while (match @cvw { Nil -> false, _ -> true }) {
+                    match @cvw {
+                        Cons(vws, vr) -> {
+                            let cwk = cell vwStackAt(core.virtualEngine, vws);
+                            while (match @cwk { Nil -> false, _ -> true }) {
+                                match @cwk {
+                                    Cons(k, kr) -> {
+                                        match mapGetI64(finalMap, k) {
+                                            Some(w) ->
+                                                if (match mapGetInt(@visibleWsByPidRev, w.pid) { None -> true, Some(_) -> false }) {
+                                                    visibleWsByPidRev <- Cons((w.pid, vws), @visibleWsByPidRev)
+                                                } else (),
+                                            None -> (),
+                                        };
+                                        cwk <- kr
+                                    },
+                                    Nil -> (),
+                                }
                             };
-                            cellSet(caw, kr)
+                            cvw <- vr
                         },
                         Nil -> (),
                     }
                 };
-                let activePids = cellGet(activePidsRev);
+                let visibleWsByPid = @visibleWsByPidRev;
 
                 let (stacksChanged, autoShifted) = vwReconcile(
                     core.virtualEngine,
@@ -1266,15 +1593,27 @@ pub def managerCoreRefresh(
                             };
                             match fromPrev {
                                 Some(pw) -> Some(pw),
-                                None ->
-                                    if (setHasI64(floatingSet, key) && setHasInt(activePids, win.pid)) Some(activeWs)
-                                    else match win.bundleId {
-                                        Some(b) -> match lookupAppWorkspace(appWsMap, b) {
-                                            Some(tgt) -> resolveWorkspaceTarget(tgt, wsCount, labels),
-                                            None -> None,
+                                None -> {
+                                    let floatHostWs =
+                                        if (setHasI64(floatingSet, key)) mapGetInt(visibleWsByPid, win.pid)
+                                        else None;
+                                    match floatHostWs {
+                                        Some(fws) -> Some(fws),
+                                        None -> {
+                                            let fromApp = match win.bundleId {
+                                                Some(b) -> match lookupAppWorkspace(appWsMap, b) {
+                                                    Some(tgt) -> resolveWorkspaceTarget(tgt, wsCount, labels),
+                                                    None -> None,
+                                                },
+                                                None -> None,
+                                            };
+                                            match fromApp {
+                                                Some(aws) -> Some(aws),
+                                                None -> vwWorkspaceForScreen(core.virtualEngine, win.screenId),
+                                            }
                                         },
-                                        None -> None,
-                                    },
+                                    }
+                                },
                             }
                         },
                     },
@@ -1285,99 +1624,94 @@ pub def managerCoreRefresh(
                     eqI64
                 );
 
-                if (listLen(autoShifted) > 0) cellSet(core.suppressExternalFocusUntil, now + 0.65) else ();
+                if (listLen(autoShifted) > 0) core.suppressExternalFocusUntil <- now + 0.65 else ();
 
-                let nextActiveRev: Cell (List TrackedWindow) = cellNew(Nil);
-                let cnaw = cellNew(vwActiveWindows(core.virtualEngine));
-                while (match cellGet(cnaw) { Nil -> false, _ -> true }) {
-                    match cellGet(cnaw) {
-                        Cons(k, kr) -> {
-                            match mapGetI64(finalMap, k) {
-                                Some(w) -> cellSet(nextActiveRev, Cons(w, cellGet(nextActiveRev))),
-                                None -> (),
-                            };
-                            cellSet(cnaw, kr)
-                        },
-                        Nil -> (),
-                    }
-                };
-                let nextActiveWins = listRev(cellGet(nextActiveRev));
-                let prevWins = cellGet(core.windows);
+                let nextActiveWins = activeTrackedFromEngine(core);
+                let prevWins = @core.windows;
                 let activeChanged =
-                    listLen(cellGet(newlyAutoFloated)) > 0
+                    listLen(@newlyAutoFloated) > 0
                     || listLen(nextActiveWins) != listLen(prevWins)
                     || {
-                        let ca = cellNew(nextActiveWins);
-                        let cb = cellNew(prevWins);
-                        let diff = cellNew(false);
-                        while (match (cellGet(ca), cellGet(cb)) { (Cons(_, _), Cons(_, _)) -> !cellGet(diff), _ -> false }) {
-                            match (cellGet(ca), cellGet(cb)) {
+                        let ca = cell nextActiveWins;
+                        let cb = cell prevWins;
+                        let diff = cell false;
+                        while (match (@ca, @cb) { (Cons(_, _), Cons(_, _)) -> !@diff, _ -> false }) {
+                            match (@ca, @cb) {
                                 (Cons(a, ta), Cons(b, tb)) -> {
                                     if (a.key != b.key || a.screenId != b.screenId || a.isResizable != b.isResizable
                                         || managerCoreIsFloating(core, a) != managerCoreIsFloating(core, b)) {
-                                        cellSet(diff, true)
+                                        diff <- true
                                     } else ();
-                                    cellSet(ca, ta);
-                                    cellSet(cb, tb)
+                                    ca <- ta;
+                                    cb <- tb
                                 },
                                 _ -> (),
                             }
                         };
-                        cellGet(diff)
+                        @diff
                     };
 
-                cellSet(core.windows, nextActiveWins);
+                core.windows <- nextActiveWins;
                 match vwActiveFocused(core.virtualEngine, eqI64) {
-                    Some(f) -> cellSet(core.lastFocused, Some(f)),
+                    Some(f) -> core.lastFocused <- Some(f),
                     None -> (),
                 };
-                let aliveKeys = listMap(finalMap, (p) -> { let (k, _) = p; k });
+                let aliveKeys = listMap(@core.windowByKey, (p) -> { let (k, _) = p; k });
                 updateHistory(core, Some(aliveKeys), deadHistoryKeys);
 
                 let traceLog = if (traceEvents) {
                     Some("refresh(virtual) ws=" + intToStr(vwActive(core.virtualEngine) + 1)
+                        + " screens=" + intToStr(listLen(screens))
                         + " active=" + intToStr(listLen(nextActiveWins))
                         + " total=" + intToStr(listLen(found))
-                        + " changed=" + (if (stacksChanged || activeChanged) "true" else "false"))
+                        + " changed=" + (if (stacksChanged || activeChanged || screensGeomChanged || screensMappingChanged) "true" else "false"))
                 } else None;
 
-                if (stacksChanged || activeChanged || switchedExt || force) {
+                if (stacksChanged || activeChanged || switchedExt || screensGeomChanged || screensMappingChanged || force) {
                     managerCoreTile(core, now, frontmostKey, effRev)
                 } else ();
 
-                if (listLen(autoShifted) > 0) {
+                if (focusedScreenDisconnected) {
+                    match vwActiveFocused(core.virtualEngine, eqI64) {
+                        Some(af) -> match mapGetI64(@core.windowByKey, af) {
+                            Some(win) -> emitFocus(core, win, now, effRev),
+                            None -> (),
+                        },
+                        None -> if (listLen(vwActiveWindows(core.virtualEngine)) == 0) emitRelinquishFocus(core, effRev) else (),
+                    }
+                } else if (listLen(autoShifted) > 0) {
                     let frontWasShifted = match frontmostKey {
                         None -> true,
                         Some(fk) -> setHasI64(autoShifted, fk),
                     };
                     if (frontWasShifted) {
                         match vwActiveFocused(core.virtualEngine, eqI64) {
-                            Some(af) -> match mapGetI64(finalMap, af) {
+                            Some(af) -> match mapGetI64(@core.windowByKey, af) {
                                 Some(win) -> emitFocus(core, win, now, effRev),
                                 None -> (),
                             },
-                            None -> if (listLen(cellGet(core.windows)) == 0) emitRelinquishFocus(core, effRev) else (),
+                            None -> if (listLen(vwActiveWindows(core.virtualEngine)) == 0) emitRelinquishFocus(core, effRev) else (),
                         }
                     } else ()
                 } else ();
 
-                if (cellGet(core.virtualSeeded) && (stacksChanged || activeChanged || switchedExt || force)) {
+                if (@core.virtualSeeded && (stacksChanged || activeChanged || switchedExt || screensGeomChanged || screensMappingChanged || force)) {
                     managerCoreRecordSessionState(core)
                 } else ();
 
-                makeOutput(core, listRev(cellGet(effRev)), true, None, traceLog)
+                makeOutput(core, listRev(@effRev), true, None, traceLog)
             } else {
                 // Native Spaces mode
                 let foundKeys = listMap(found, (w: TrackedWindow) -> w.key);
-                let orderedKeys = cellNew(orderUsingHistory(foundKeys, cellGet(core.history), eqI64));
-                let hist = cellGet(core.history);
-                let cf = cellNew(found);
-                while (match cellGet(cf) { Nil -> false, _ -> true }) {
-                    match cellGet(cf) {
+                let orderedKeys = cell orderUsingHistory(foundKeys, @core.history, eqI64);
+                let hist = @core.history;
+                let cf = cell found;
+                while (match @cf { Nil -> false, _ -> true }) {
+                    match @cf {
                         Cons(w, fr) -> {
                             if (!setHasI64(hist, w.key)) {
-                                let without = listFilter(cellGet(orderedKeys), (k) -> k != w.key);
-                                let inserted = match cellGet(core.lastFocused) {
+                                let without = listFilter(@orderedKeys, (k) -> k != w.key);
+                                let inserted = match @core.lastFocused {
                                     Some(fk) -> match listIndexOfBy(without, (k) -> k == fk && (match mapGetI64(finalMap, k) {
                                         Some(ow) -> ow.screenId == w.screenId,
                                         None -> false,
@@ -1388,77 +1722,58 @@ pub def managerCoreRefresh(
                                     None -> None,
                                 };
                                 match inserted {
-                                    Some(nl) -> cellSet(orderedKeys, nl),
-                                    None -> cellSet(orderedKeys, listAppend(without, [w.key])),
+                                    Some(nl) -> orderedKeys <- nl,
+                                    None -> orderedKeys <- listAppend(without, [w.key]),
                                 }
                             } else ();
-                            cellSet(cf, fr)
+                            cf <- fr
                         },
                         Nil -> (),
                     }
                 };
-                let orderedRev: Cell (List TrackedWindow) = cellNew(Nil);
-                let cok = cellNew(cellGet(orderedKeys));
-                while (match cellGet(cok) { Nil -> false, _ -> true }) {
-                    match cellGet(cok) {
+                let orderedRev: Cell (List TrackedWindow) = cell Nil;
+                let cok = cell @orderedKeys;
+                while (match @cok { Nil -> false, _ -> true }) {
+                    match @cok {
                         Cons(k, kr) -> {
                             match mapGetI64(finalMap, k) {
-                                Some(w) -> cellSet(orderedRev, Cons(w, cellGet(orderedRev))),
+                                Some(w) -> orderedRev <- Cons(w, @orderedRev),
                                 None -> (),
                             };
-                            cellSet(cok, kr)
+                            cok <- kr
                         },
                         Nil -> (),
                     }
                 };
-                let ordered = listRev(cellGet(orderedRev));
-                let prevWins = cellGet(core.windows);
-                let changed = listLen(ordered) != listLen(prevWins) || {
-                    let ca = cellNew(ordered);
-                    let cb = cellNew(prevWins);
-                    let diff = cellNew(false);
-                    while (match (cellGet(ca), cellGet(cb)) { (Cons(_, _), Cons(_, _)) -> !cellGet(diff), _ -> false }) {
-                        match (cellGet(ca), cellGet(cb)) {
+                let ordered = listRev(@orderedRev);
+                let prevWins = @core.windows;
+                let changed = screensGeomChanged || listLen(ordered) != listLen(prevWins) || {
+                    let ca = cell ordered;
+                    let cb = cell prevWins;
+                    let diff = cell false;
+                    while (match (@ca, @cb) { (Cons(_, _), Cons(_, _)) -> !@diff, _ -> false }) {
+                        match (@ca, @cb) {
                             (Cons(a, ta), Cons(b, tb)) -> {
-                                if (a.key != b.key || a.screenId != b.screenId) cellSet(diff, true) else ();
-                                cellSet(ca, ta);
-                                cellSet(cb, tb)
+                                if (a.key != b.key || a.screenId != b.screenId) diff <- true else ();
+                                ca <- ta;
+                                cb <- tb
                             },
                             _ -> (),
                         }
                     };
-                    cellGet(diff)
+                    @diff
                 };
                 let traceLog = if (traceEvents) {
                     Some("refresh " + floatToStr(now) + " windows=" + intToStr(listLen(ordered)) + " changed=" + (if (changed) "true" else "false"))
                 } else None;
-                cellSet(core.windows, ordered);
+                core.windows <- ordered;
                 managerCoreRememberFocus(core, now, frontmostKey);
                 updateHistory(core, None, deadHistoryKeys);
                 if (changed || force) managerCoreTile(core, now, frontmostKey, effRev) else ();
-                makeOutput(core, listRev(cellGet(effRev)), true, None, traceLog)
+                makeOutput(core, listRev(@effRev), true, None, traceLog)
             }
         }
     }
-
-def activeTrackedFromEngine(core: ManagerCore): List TrackedWindow = {
-    let wMap = cellGet(core.windowByKey);
-    let rev: Cell (List TrackedWindow) = cellNew(Nil);
-    let cur = cellNew(vwActiveWindows(core.virtualEngine));
-    while (match cellGet(cur) { Nil -> false, _ -> true }) {
-        match cellGet(cur) {
-            Cons(k, r) -> {
-                match mapGetI64(wMap, k) {
-                    Some(w) -> cellSet(rev, Cons(w, cellGet(rev))),
-                    None -> (),
-                };
-                cellSet(cur, r)
-            },
-            Nil -> (),
-        }
-    };
-    listRev(cellGet(rev))
-}
 
 pub def managerCoreHandleAxFocus(
     core: ManagerCore,
@@ -1469,26 +1784,34 @@ pub def managerCoreHandleAxFocus(
     liveFrames: List (Int64, Rect)
 ): ManagerActionOutput = {
     updateLiveFrames(core, liveFrames);
+    let prevFocusedScreen = vwFocusedScreen(core.virtualEngine);
     if (trusted && !locked) managerCoreRememberFocus(core, now, frontmostKey) else ();
-    if (!managerCoreIsVirtual(core) || cellGet(core.paused) || !trusted || locked
-        || now < cellGet(core.suppressExternalFocusUntil)) {
+    if (!managerCoreIsVirtual(core) || @core.paused || !trusted || locked
+        || now < @core.suppressExternalFocusUntil) {
         managerCoreRememberFocus(core, now, frontmostKey);
         makeOutput(core, Nil, false, None, None)
     } else match frontmostKey {
-        Some(fk) -> match vwHandleExternalFocus(core.virtualEngine, fk, eqI64) {
-            Some(_) -> {
-                cellSet(core.lastFocused, Some(fk));
-                cellSet(core.windows, activeTrackedFromEngine(core));
-                let effRev: Cell (List WindowEffect) = cellNew(Nil);
+        Some(fk) -> match vwHandleExternalFocusMulti(core.virtualEngine, fk, eqI64) {
+            ExtFocusBroughtHidden { screenId: _, workspace: _ } -> {
+                core.lastFocused <- Some(fk);
+                core.windows <- activeTrackedFromEngine(core);
+                let effRev: Cell (List WindowEffect) = cell Nil;
                 managerCoreTile(core, now, frontmostKey, effRev);
-                match mapGetI64(cellGet(core.windowByKey), fk) {
+                match mapGetI64(@core.windowByKey, fk) {
                     Some(win) -> emitFocus(core, win, now, effRev),
                     None -> (),
                 };
                 managerCoreRecordSessionState(core);
-                makeOutput(core, listRev(cellGet(effRev)), true, None, None)
+                makeOutput(core, listRev(@effRev), true, None, None)
             },
-            None -> {
+            ExtFocusVisibleScreen { screenId: sid, workspace: _, screenChanged: sc } -> {
+                let changed = sc || !optEqBy(prevFocusedScreen, Some(sid), eqInt);
+                core.lastFocused <- Some(fk);
+                core.lastFocusedScreenId <- Some(sid);
+                if (changed) managerCoreRecordSessionState(core) else ();
+                makeOutput(core, Nil, changed, None, None)
+            },
+            ExtFocusIgnored -> {
                 managerCoreRememberFocus(core, now, frontmostKey);
                 makeOutput(core, Nil, false, None, None)
             },
@@ -1510,46 +1833,148 @@ pub def managerCoreHandleAppActivated(
     liveFrames: List (Int64, Rect)
 ): ManagerActionOutput = {
     updateLiveFrames(core, liveFrames);
+    let prevFocusedScreen = vwFocusedScreen(core.virtualEngine);
     if (trusted && !locked) {
         managerCoreRememberFocus(core, now, appFocusedKey);
-        if (listLen(cellGet(core.windows)) == 0 && (match cellGet(core.programmaticFocusKey) { None -> true, Some(_) -> false })) {
-            cellSet(core.suppressExternalFocusUntil, 0.0)
+        if (listLen(vwActiveWindows(core.virtualEngine)) == 0 && (match @core.programmaticFocusKey { None -> true, Some(_) -> false })) {
+            core.suppressExternalFocusUntil <- 0.0
         } else ()
     } else ();
-    if (!managerCoreIsVirtual(core) || cellGet(core.paused) || !trusted || locked
-        || now < cellGet(core.suppressExternalFocusUntil)) {
+    if (!managerCoreIsVirtual(core) || @core.paused || !trusted || locked
+        || now < @core.suppressExternalFocusUntil) {
         makeOutput(core, Nil, false, None, None)
     } else {
         let targetKey = match appFocusedKey {
             Some(k) -> Some(k),
             None -> {
-                let wMap = cellGet(core.windowByKey);
+                let wMap = @core.windowByKey;
                 let appKeys = listFilter(vwAllWindows(core.virtualEngine), (k) ->
                     match mapGetI64(wMap, k) { Some(w) -> w.pid == pid, None -> false }
                 );
-                let actSet = vwActiveWindows(core.virtualEngine);
-                if (!listAny(appKeys, (k) -> setHasI64(actSet, k))) {
+                let visSet = vwVisibleWindows(core.virtualEngine);
+                if (!listAny(appKeys, (k) -> setHasI64(visSet, k))) {
                     match appKeys { Cons(h, _) -> Some(h), Nil -> None }
                 } else None
             },
         };
         match targetKey {
-            Some(tk) -> match vwHandleExternalFocus(core.virtualEngine, tk, eqI64) {
-                Some(_) -> {
-                    cellSet(core.lastFocused, Some(tk));
-                    cellSet(core.windows, activeTrackedFromEngine(core));
-                    let effRev: Cell (List WindowEffect) = cellNew(Nil);
+            Some(tk) -> match vwHandleExternalFocusMulti(core.virtualEngine, tk, eqI64) {
+                ExtFocusBroughtHidden { screenId: _, workspace: _ } -> {
+                    core.lastFocused <- Some(tk);
+                    core.windows <- activeTrackedFromEngine(core);
+                    let effRev: Cell (List WindowEffect) = cell Nil;
                     managerCoreTile(core, now, Some(tk), effRev);
-                    match mapGetI64(cellGet(core.windowByKey), tk) {
+                    match mapGetI64(@core.windowByKey, tk) {
                         Some(win) -> emitFocus(core, win, now, effRev),
                         None -> (),
                     };
                     managerCoreRecordSessionState(core);
-                    makeOutput(core, listRev(cellGet(effRev)), true, None, None)
+                    makeOutput(core, listRev(@effRev), true, None, None)
                 },
-                None -> makeOutput(core, Nil, false, None, None),
+                ExtFocusVisibleScreen { screenId: sid, workspace: _, screenChanged: sc } -> {
+                    let changed = sc || !optEqBy(prevFocusedScreen, Some(sid), eqInt);
+                    core.lastFocused <- Some(tk);
+                    core.lastFocusedScreenId <- Some(sid);
+                    if (changed) managerCoreRecordSessionState(core) else ();
+                    makeOutput(core, Nil, changed, None, None)
+                },
+                ExtFocusIgnored -> makeOutput(core, Nil, false, None, None),
             },
             None -> makeOutput(core, Nil, false, None, None),
+        }
+    }
+}
+
+pub def managerCoreSwitchWorkspaceOnScreen(
+    core: ManagerCore,
+    index: Int,
+    now: Float,
+    trusted: Bool,
+    frontmostKey: Option Int64,
+    liveFrames: List (Int64, Rect),
+    targetScreenId: Option Int,
+    pointerScreenId: Option Int
+): ManagerActionOutput = {
+    updateLiveFrames(core, liveFrames);
+    if (!managerCoreIsVirtual(core) || @core.paused || !trusted || index < 0 || index >= vwCount(core.virtualEngine)) {
+        makeOutput(core, Nil, true, None, None)
+    } else {
+        managerCoreRememberFocus(core, now, frontmostKey);
+        let resolvedScreen = match targetScreenId {
+            Some(tsid) if (isScreenMapped(core, tsid)) -> {
+                match pointerScreenId {
+                    Some(psid) if (isScreenMapped(core, psid)) -> core.lastPointerScreenId <- Some(psid),
+                    _ -> (),
+                };
+                Some(tsid)
+            },
+            _ -> managerCoreResolveFocusedScreen(core, now, frontmostKey, pointerScreenId),
+        };
+        let effRev: Cell (List WindowEffect) = cell Nil;
+        let outcome = vwSwitchWorkspaceOnScreen(core.virtualEngine, resolvedScreen, index, eqI64);
+        match outcome {
+            SwitchNoOp -> {
+                // Truly idempotent if focus is already on this workspace; only focus if missing.
+                let actKeys = vwActiveWindows(core.virtualEngine);
+                let alreadyFocusedHere = match frontmostKey {
+                    Some(fk) -> setHasI64(actKeys, fk),
+                    None -> listLen(actKeys) == 0,
+                };
+                if (!alreadyFocusedHere) {
+                    core.suppressExternalFocusUntil <- now + 0.45;
+                    match vwActiveFocused(core.virtualEngine, eqI64) {
+                        Some(tk) -> match mapGetI64(@core.windowByKey, tk) {
+                            Some(tw) -> emitFocus(core, tw, now, effRev),
+                            None -> (),
+                        },
+                        None -> if (listLen(actKeys) == 0) emitRelinquishFocus(core, effRev) else (),
+                    }
+                } else ();
+                makeOutput(core, listRev(@effRev), false, None, None)
+            },
+            SwitchFocusScreen { targetScreenId: sid, targetWorkspace: _ } -> {
+                core.lastFocusedScreenId <- Some(sid);
+                core.suppressExternalFocusUntil <- now + 0.45;
+                match vwActiveFocused(core.virtualEngine, eqI64) {
+                    Some(tk) -> match mapGetI64(@core.windowByKey, tk) {
+                        Some(tw) -> emitFocus(core, tw, now, effRev),
+                        None -> (),
+                    },
+                    None -> if (listLen(vwActiveWindows(core.virtualEngine)) == 0) emitRelinquishFocus(core, effRev) else (),
+                };
+                managerCoreRecordSessionState(core);
+                makeOutput(core, listRev(@effRev), true, None, None)
+            },
+            SwitchReplaced { targetScreenId: sid, oldWorkspace: _, newWorkspace: _ } -> {
+                core.lastFocusedScreenId <- Some(sid);
+                core.suppressExternalFocusUntil <- now + 0.45;
+                core.windows <- activeTrackedFromEngine(core);
+                managerCoreTile(core, now, frontmostKey, effRev);
+                match vwActiveFocused(core.virtualEngine, eqI64) {
+                    Some(tk) -> match mapGetI64(@core.windowByKey, tk) {
+                        Some(tw) -> emitFocus(core, tw, now, effRev),
+                        None -> (),
+                    },
+                    None -> if (listLen(vwActiveWindows(core.virtualEngine)) == 0) emitRelinquishFocus(core, effRev) else (),
+                };
+                managerCoreRecordSessionState(core);
+                makeOutput(core, listRev(@effRev), true, None, None)
+            },
+            SwitchSwapped { screenA: sidA, screenB: _, workspaceA: _, workspaceB: _ } -> {
+                core.lastFocusedScreenId <- Some(sidA);
+                core.suppressExternalFocusUntil <- now + 0.45;
+                core.windows <- activeTrackedFromEngine(core);
+                managerCoreTile(core, now, frontmostKey, effRev);
+                match vwActiveFocused(core.virtualEngine, eqI64) {
+                    Some(tk) -> match mapGetI64(@core.windowByKey, tk) {
+                        Some(tw) -> emitFocus(core, tw, now, effRev),
+                        None -> (),
+                    },
+                    None -> if (listLen(vwActiveWindows(core.virtualEngine)) == 0) emitRelinquishFocus(core, effRev) else (),
+                };
+                managerCoreRecordSessionState(core);
+                makeOutput(core, listRev(@effRev), true, None, None)
+            },
         }
     }
 }
@@ -1561,27 +1986,52 @@ pub def managerCoreSwitchWorkspace(
     trusted: Bool,
     frontmostKey: Option Int64,
     liveFrames: List (Int64, Rect)
+): ManagerActionOutput =
+    managerCoreSwitchWorkspaceOnScreen(core, index, now, trusted, frontmostKey, liveFrames, None, None)
+
+pub def managerCoreMoveWindowToWorkspaceWithPointer(
+    core: ManagerCore,
+    index: Int,
+    now: Float,
+    trusted: Bool,
+    frontmostKey: Option Int64,
+    liveFrames: List (Int64, Rect),
+    pointerScreenId: Option Int
 ): ManagerActionOutput = {
     updateLiveFrames(core, liveFrames);
-    if (!managerCoreIsVirtual(core) || cellGet(core.paused) || !trusted || index < 0 || index >= vwCount(core.virtualEngine)) {
+    if (!managerCoreIsVirtual(core) || @core.paused || !trusted || index < 0 || index >= vwCount(core.virtualEngine)) {
         makeOutput(core, Nil, true, None, None)
     } else {
-        managerCoreRememberFocus(core, now, frontmostKey);
-        cellSet(core.suppressExternalFocusUntil, now + 0.45);
-        let effRev: Cell (List WindowEffect) = cellNew(Nil);
-        if (vwSwitchTo(core.virtualEngine, index, eqI64)) {
-            cellSet(core.windows, activeTrackedFromEngine(core));
-            managerCoreTile(core, now, frontmostKey, effRev)
-        } else ();
-        match vwActiveFocused(core.virtualEngine, eqI64) {
-            Some(tk) -> match mapGetI64(cellGet(core.windowByKey), tk) {
-                Some(tw) -> emitFocus(core, tw, now, effRev),
-                None -> (),
+        let _ = managerCoreResolveFocusedScreen(core, now, frontmostKey, pointerScreenId);
+        match managerCoreFocusedIndex(core, now, frontmostKey) {
+            None -> makeOutput(core, Nil, true, None, None),
+            Some(i) -> match listNthOpt(@core.windows, i) {
+                None -> makeOutput(core, Nil, true, None, None),
+                Some(moving) -> {
+                    core.suppressExternalFocusUntil <- now + 0.45;
+                    let (moved, nextFocusOpt) = vwMoveWindow(core.virtualEngine, moving.key, index, eqI64);
+                    if (!moved) makeOutput(core, Nil, true, None, None)
+                    else {
+                        match moving.windowId {
+                            Some(wid) -> core.lastWorkspaceByWid <- mapSetInt(@core.lastWorkspaceByWid, wid, index),
+                            None -> (),
+                        };
+                        core.windows <- activeTrackedFromEngine(core);
+                        let effRev: Cell (List WindowEffect) = cell Nil;
+                        managerCoreTile(core, now, frontmostKey, effRev);
+                        match nextFocusOpt {
+                            Some(nk) -> match mapGetI64(@core.windowByKey, nk) {
+                                Some(nw) -> emitFocus(core, nw, now, effRev),
+                                None -> emitRelinquishFocus(core, effRev),
+                            },
+                            None -> emitRelinquishFocus(core, effRev),
+                        };
+                        managerCoreRecordSessionState(core);
+                        makeOutput(core, listRev(@effRev), true, None, None)
+                    }
+                },
             },
-            None -> if (listLen(cellGet(core.windows)) == 0) emitRelinquishFocus(core, effRev) else (),
-        };
-        managerCoreRecordSessionState(core);
-        makeOutput(core, listRev(cellGet(effRev)), true, None, None)
+        }
     }
 }
 
@@ -1592,64 +2042,100 @@ pub def managerCoreMoveWindowToWorkspace(
     trusted: Bool,
     frontmostKey: Option Int64,
     liveFrames: List (Int64, Rect)
-): ManagerActionOutput = {
-    updateLiveFrames(core, liveFrames);
-    if (!managerCoreIsVirtual(core) || cellGet(core.paused) || !trusted || index < 0 || index >= vwCount(core.virtualEngine)) {
-        makeOutput(core, Nil, true, None, None)
-    } else match managerCoreFocusedIndex(core, now, frontmostKey) {
-        None -> makeOutput(core, Nil, true, None, None),
-        Some(i) -> match listNthOpt(cellGet(core.windows), i) {
-            None -> makeOutput(core, Nil, true, None, None),
-            Some(moving) -> {
-                cellSet(core.suppressExternalFocusUntil, now + 0.45);
-                let (moved, nextFocusOpt) = vwMoveWindow(core.virtualEngine, moving.key, index, eqI64);
-                if (!moved) makeOutput(core, Nil, true, None, None)
-                else {
-                    match moving.windowId {
-                        Some(wid) -> cellSet(core.lastWorkspaceByWid, mapSetInt(cellGet(core.lastWorkspaceByWid), wid, index)),
-                        None -> (),
-                    };
-                    cellSet(core.windows, activeTrackedFromEngine(core));
-                    let effRev: Cell (List WindowEffect) = cellNew(Nil);
-                    managerCoreTile(core, now, frontmostKey, effRev);
-                    match nextFocusOpt {
-                        Some(nk) -> match mapGetI64(cellGet(core.windowByKey), nk) {
-                            Some(nw) -> emitFocus(core, nw, now, effRev),
-                            None -> emitRelinquishFocus(core, effRev),
-                        },
-                        None -> emitRelinquishFocus(core, effRev),
-                    };
-                    managerCoreRecordSessionState(core);
-                    makeOutput(core, listRev(cellGet(effRev)), true, None, None)
-                }
-            },
+): ManagerActionOutput =
+    managerCoreMoveWindowToWorkspaceWithPointer(core, index, now, trusted, frontmostKey, liveFrames, None)
+
+def adjacentScreenId(core: ManagerCore, curSid: Int, delta: Int): Option Int = {
+    let screens = @core.lastScreens;
+    let spatial = orderedScreenIdsSpatially(screens);
+    let mapped = if (managerCoreIsVirtual(core)) {
+        listFilter(spatial, (sid) -> isScreenMapped(core, sid))
+    } else spatial;
+    let n = listLen(mapped);
+    if (n <= 1) None
+    else match listIndexOfBy(mapped, (sid) -> sid == curSid) {
+        Some(pos) -> {
+            let nextPos = (pos + (if (delta >= 0) 1 else n - 1)) % n;
+            listNthOpt(mapped, nextPos)
         },
+        None -> listNthOpt(mapped, 0),
     }
 }
 
-def syncActiveVirtualStack(core: ManagerCore): Void =
+pub def managerCoreCycleScreenFocus(
+    core: ManagerCore,
+    delta: Int,
+    now: Float,
+    trusted: Bool,
+    frontmostKey: Option Int64,
+    pointerScreenId: Option Int
+): ManagerActionOutput =
+    if (@core.paused || !trusted) makeOutput(core, Nil, false, None, None)
+    else {
+        managerCoreRememberFocus(core, now, frontmostKey);
+        match managerCoreResolveFocusedScreen(core, now, frontmostKey, pointerScreenId) {
+            None -> makeOutput(core, Nil, false, None, None),
+            Some(curSid) -> match adjacentScreenId(core, curSid, delta) {
+                None -> makeOutput(core, Nil, false, None, None),
+                Some(nextSid) -> {
+                    let effRev: Cell (List WindowEffect) = cell Nil;
+                    core.lastFocusedScreenId <- Some(nextSid);
+                    core.suppressExternalFocusUntil <- now + 0.45;
+                    if (managerCoreIsVirtual(core)) {
+                        match vwFocusScreen(core.virtualEngine, nextSid) {
+                            Some(ws) -> match vwFocusedFor(core.virtualEngine, ws, eqI64) {
+                                Some(tk) -> match mapGetI64(@core.windowByKey, tk) {
+                                    Some(tw) -> emitFocus(core, tw, now, effRev),
+                                    None -> emitRelinquishFocus(core, effRev),
+                                },
+                                None -> emitRelinquishFocus(core, effRev),
+                            },
+                            None -> (),
+                        };
+                        managerCoreRecordSessionState(core)
+                    } else {
+                        match listFindBy(@core.windows, (w: TrackedWindow) -> w.screenId == nextSid) {
+                            Some(tw) -> emitFocus(core, tw, now, effRev),
+                            None -> emitRelinquishFocus(core, effRev),
+                        }
+                    };
+                    makeOutput(core, listRev(@effRev), true, None, None)
+                },
+            },
+        }
+    }
+
+def syncVirtualStackForScreen(core: ManagerCore, screenId: Int): Void =
     if (managerCoreIsVirtual(core)) {
-        let keys = listMap(cellGet(core.windows), (w: TrackedWindow) -> w.key);
-        vwReplaceActiveStack(core.virtualEngine, keys, eqI64)
+        let screenKeys = listMap(
+            listFilter(@core.windows, (w: TrackedWindow) -> w.screenId == screenId),
+            (w: TrackedWindow) -> w.key
+        );
+        match vwWorkspaceForScreen(core.virtualEngine, screenId) {
+            Some(ws) -> vwReplaceStack(core.virtualEngine, ws, screenKeys, eqI64),
+            None -> vwReplaceActiveStack(core.virtualEngine, screenKeys, eqI64),
+        }
     } else ()
 
-pub def managerCoreHandleKey(
+pub def managerCoreHandleKeyWithPointer(
     core: ManagerCore,
     code: Int,
     shift: Bool,
     now: Float,
     trusted: Bool,
     frontmostKey: Option Int64,
-    liveFrames: List (Int64, Rect)
+    liveFrames: List (Int64, Rect),
+    pointerScreenId: Option Int
 ): ManagerActionOutput = {
     updateLiveFrames(core, liveFrames);
     if (code == kvkAnsiP()) {
-        let nextPaused = !cellGet(core.paused);
-        cellSet(core.paused, nextPaused);
+        let nextPaused = !@core.paused;
+        core.paused <- nextPaused;
         makeOutput(core, Nil, true, Some(nextPaused), None)
-    } else if (cellGet(core.paused) || !trusted) {
+    } else if (@core.paused || !trusted) {
         makeOutput(core, Nil, true, None, None)
     } else {
+        let _ = managerCoreResolveFocusedScreen(core, now, frontmostKey, pointerScreenId);
         let digitHit =
             if (managerCoreIsVirtual(core)) {
                 match listIndexOfBy(workspaceDigitKeyCodes(), (c) -> c == code) {
@@ -1659,191 +2145,219 @@ pub def managerCoreHandleKey(
             } else None;
         match digitHit {
             Some(dIdx) ->
-                if (shift) managerCoreMoveWindowToWorkspace(core, dIdx, now, trusted, frontmostKey, liveFrames)
-                else managerCoreSwitchWorkspace(core, dIdx, now, trusted, frontmostKey, liveFrames),
-            None -> {
-                let effRev: Cell (List WindowEffect) = cellNew(Nil);
-                if (code == kvkAnsiT()) {
-                    match managerCoreFocusedIndex(core, now, frontmostKey) {
-                        Some(i) -> match listNthOpt(cellGet(core.windows), i) {
-                            Some(win) if (win.isResizable) -> match screenForId(core, win.screenId) {
-                                Some(scr) -> {
-                                    cellSet(core.userToggledFloatKeys, setAddI64(cellGet(core.userToggledFloatKeys), win.key));
-                                    cellSet(core.autoFloatedKeys, setRemI64(cellGet(core.autoFloatedKeys), win.key));
-                                    if (setHasI64(cellGet(core.floating), win.key)) {
-                                        if (!isParkedWindowFrame(win.frame, scr.fullFrame)) {
-                                            cellSet(core.savedFrames, mapSetI64(cellGet(core.savedFrames), win.key, win.frame))
-                                        } else ();
-                                        cellSet(core.floating, setRemI64(cellGet(core.floating), win.key));
-                                        managerCoreTile(core, now, frontmostKey, effRev)
-                                    } else {
-                                        cellSet(core.floating, setAddI64(cellGet(core.floating), win.key));
-                                        managerCoreTile(core, now, frontmostKey, effRev);
-                                        let area = scr.visibleFrame;
-                                        let inset = insetArea(area, cellGet(core.outerGap));
-                                        let restored = match mapGetI64(cellGet(core.savedFrames), win.key) {
-                                            Some(s) -> {
-                                                let isFull = abs(s.w - area.w) <= 4.0 && abs(s.h - area.h) <= 4.0;
-                                                let isInset = abs(s.w - inset.w) <= 4.0 && abs(s.h - inset.h) <= 4.0;
-                                                if (!isFull && !isInset) s else centeredFrame(860.0, 600.0, area)
-                                            },
-                                            None -> centeredFrame(860.0, 600.0, area),
-                                        };
-                                        cellSet(core.savedFrames, mapSetI64(cellGet(core.savedFrames), win.key, restored));
-                                        cellSet(effRev, Cons(EffSetFrame { key: win.key, rect: restored }, cellGet(effRev)));
-                                        setWindowFrameInMap(core, win.key, restored);
-                                        emitFocus(core, win, now, effRev)
-                                    };
-                                    managerCoreRecordSessionState(core)
+                if (shift) managerCoreMoveWindowToWorkspaceWithPointer(core, dIdx, now, trusted, frontmostKey, liveFrames, pointerScreenId)
+                else managerCoreSwitchWorkspaceOnScreen(core, dIdx, now, trusted, frontmostKey, liveFrames, None, pointerScreenId),
+            None ->
+                if (code == kvkAnsiLeftBracket() || code == kvkAnsiRightBracket()) {
+                    let delta = if (code == kvkAnsiRightBracket()) 1 else -1;
+                    if (!shift) {
+                        managerCoreCycleScreenFocus(core, delta, now, trusted, frontmostKey, pointerScreenId)
+                    } else if (managerCoreIsVirtual(core)) {
+                        match managerCoreResolveFocusedScreen(core, now, frontmostKey, pointerScreenId) {
+                            Some(curSid) -> match adjacentScreenId(core, curSid, delta) {
+                                Some(nextSid) -> match vwWorkspaceForScreen(core.virtualEngine, nextSid) {
+                                    Some(targetWs) ->
+                                        managerCoreMoveWindowToWorkspaceWithPointer(core, targetWs, now, trusted, frontmostKey, liveFrames, pointerScreenId),
+                                    None -> makeOutput(core, Nil, false, None, None),
                                 },
-                                None -> (),
+                                None -> makeOutput(core, Nil, false, None, None),
                             },
-                            _ -> (),
-                        },
-                        None -> (),
-                    }
-                } else if (code == kvkAnsiH()) {
-                    let nextR = maxFloat(managerCoreRatio(core) - cellGet(core.ratioStep), 0.2);
-                    managerCoreSetRatio(core, nextR);
-                    managerCoreTile(core, now, frontmostKey, effRev);
-                    managerCoreRecordSessionState(core)
-                } else if (code == kvkAnsiL()) {
-                    let nextR = minFloat(managerCoreRatio(core) + cellGet(core.ratioStep), 0.8);
-                    managerCoreSetRatio(core, nextR);
-                    managerCoreTile(core, now, frontmostKey, effRev);
-                    managerCoreRecordSessionState(core)
-                } else if (code == kvkAnsiComma()) {
-                    managerCoreSetMasters(core, managerCoreMasters(core) + 1);
-                    managerCoreTile(core, now, frontmostKey, effRev);
-                    managerCoreRecordSessionState(core)
-                } else if (code == kvkAnsiPeriod()) {
-                    managerCoreSetMasters(core, maxInt(managerCoreMasters(core) - 1, 1));
-                    managerCoreTile(core, now, frontmostKey, effRev);
-                    managerCoreRecordSessionState(core)
-                } else if (code == kvkSpace()) {
-                    managerCoreSetLayoutMode(core, (managerCoreLayoutMode(core) + 1) % 3);
-                    managerCoreTile(core, now, frontmostKey, effRev);
-                    managerCoreRecordSessionState(core)
-                } else if (code == kvkAnsiJ() || code == kvkAnsiK()) {
-                    let wins = cellGet(core.windows);
-                    if (listLen(wins) > 1) {
+                            None -> makeOutput(core, Nil, false, None, None),
+                        }
+                    } else makeOutput(core, Nil, false, None, None)
+                } else {
+                    let effRev: Cell (List WindowEffect) = cell Nil;
+                    let allFullRects = listMap(@core.lastScreens, (s: ScreenSpec) -> s.fullFrame);
+                    if (code == kvkAnsiT()) {
                         match managerCoreFocusedIndex(core, now, frontmostKey) {
-                            Some(i) -> match listNthOpt(wins, i) {
-                                Some(curWin) -> {
-                                    let focusScreen = curWin.screenId;
-                                    // Gather matching indices
-                                    let idxRev: Cell (List Int) = cellNew(Nil);
-                                    let k = cellNew(0);
-                                    let cw = cellNew(wins);
-                                    while (match cellGet(cw) { Nil -> false, _ -> true }) {
-                                        match cellGet(cw) {
-                                            Cons(w, wr) -> {
-                                                let matchWin = w.screenId == focusScreen && (!shift || !managerCoreIsFloating(core, w));
-                                                if (matchWin) cellSet(idxRev, Cons(cellGet(k), cellGet(idxRev))) else ();
-                                                cellSet(k, cellGet(k) + 1);
-                                                cellSet(cw, wr)
-                                            },
-                                            Nil -> (),
-                                        }
-                                    };
-                                    let indices = listRev(cellGet(idxRev));
-                                    let ilen = listLen(indices);
-                                    if (ilen > 1) {
-                                        match listIndexOfBy(indices, (idx) -> idx == i) {
-                                            Some(p) -> {
-                                                let step = if (code == kvkAnsiJ()) 1 else ilen - 1;
-                                                let nextPos = (p + step) % ilen;
-                                                match listNthOpt(indices, nextPos) {
-                                                    Some(nextIdx) ->
-                                                        if (shift) {
-                                                            let dir = if (code == kvkAnsiJ()) 1 else -1;
-                                                            if ((dir > 0 && p == ilen - 1) || (dir < 0 && p == 0)) {
-                                                                // Rotate group
-                                                                let grp = listMap(indices, (idx) -> match listNthOpt(wins, idx) { Some(w) -> w, None -> curWin });
-                                                                let rotated = if (dir > 0) {
-                                                                    match listNthOpt(grp, ilen - 1) {
-                                                                        Some(lastW) -> Cons(lastW, listRemoveAt(grp, ilen - 1)),
-                                                                        None -> grp,
-                                                                    }
-                                                                } else match grp {
-                                                                    Cons(firstW, restG) -> listAppend(restG, [firstW]),
-                                                                    Nil -> grp,
-                                                                };
-                                                                let wCell = cellNew(wins);
-                                                                let ci = cellNew(indices);
-                                                                let cg = cellNew(rotated);
-                                                                while (match (cellGet(ci), cellGet(cg)) { (Cons(_, _), Cons(_, _)) -> true, _ -> false }) {
-                                                                    match (cellGet(ci), cellGet(cg)) {
-                                                                        (Cons(wi, ir), Cons(ww, gr)) -> {
-                                                                            cellSet(wCell, listReplaceAt(cellGet(wCell), wi, ww));
-                                                                            cellSet(ci, ir);
-                                                                            cellSet(cg, gr)
-                                                                        },
-                                                                        _ -> (),
-                                                                    }
-                                                                };
-                                                                cellSet(core.windows, cellGet(wCell))
-                                                            } else {
-                                                                cellSet(core.windows, listSwapIndices(wins, i, nextIdx))
-                                                            };
-                                                            syncActiveVirtualStack(core);
-                                                            let aliveOpt = if (managerCoreIsVirtual(core)) {
-                                                                Some(listMap(cellGet(core.windowByKey), (pr) -> { let (kk, _) = pr; kk }))
-                                                            } else None;
-                                                            updateHistory(core, aliveOpt, Nil);
-                                                            managerCoreTile(core, now, frontmostKey, effRev);
-                                                            managerCoreRecordSessionState(core)
-                                                        } else {
-                                                            match listNthOpt(wins, nextIdx) {
-                                                                Some(nextWin) -> {
-                                                                    emitFocus(core, nextWin, now, effRev);
-                                                                    managerCoreRecordSessionState(core)
-                                                                },
-                                                                None -> (),
-                                                            }
-                                                        },
-                                                    None -> (),
-                                                }
-                                            },
-                                            None -> (),
-                                        }
-                                    } else ()
+                            Some(i) -> match listNthOpt(@core.windows, i) {
+                                Some(win) if (win.isResizable) -> match screenForId(core, win.screenId) {
+                                    Some(scr) -> {
+                                        core.userToggledFloatKeys <- setAddI64(@core.userToggledFloatKeys, win.key);
+                                        core.autoFloatedKeys <- setRemI64(@core.autoFloatedKeys, win.key);
+                                        if (setHasI64(@core.floating, win.key)) {
+                                            if (!isParkedWindowFrameAcrossScreens(win.frame, allFullRects)) {
+                                                core.savedFrames <- mapSetI64(@core.savedFrames, win.key, win.frame)
+                                            } else ();
+                                            core.floating <- setRemI64(@core.floating, win.key);
+                                            managerCoreTile(core, now, frontmostKey, effRev)
+                                        } else {
+                                            core.floating <- setAddI64(@core.floating, win.key);
+                                            managerCoreTile(core, now, frontmostKey, effRev);
+                                            let area = scr.visibleFrame;
+                                            let inset = insetArea(area, @core.outerGap);
+                                            let restored = match mapGetI64(@core.savedFrames, win.key) {
+                                                Some(s) if (frameBelongsToScreen(@core.lastScreens, s, scr.id)) -> {
+                                                    let isFull = abs(s.w - area.w) <= 4.0 && abs(s.h - area.h) <= 4.0;
+                                                    let isInset = abs(s.w - inset.w) <= 4.0 && abs(s.h - inset.h) <= 4.0;
+                                                    if (!isFull && !isInset) s else centeredFrame(860.0, 600.0, area)
+                                                },
+                                                _ -> centeredFrame(860.0, 600.0, area),
+                                            };
+                                            core.savedFrames <- mapSetI64(@core.savedFrames, win.key, restored);
+                                            effRev <- Cons(EffSetFrame { key: win.key, rect: restored }, @effRev);
+                                            setWindowFrameInMap(core, win.key, restored);
+                                            emitFocus(core, win, now, effRev)
+                                        };
+                                        managerCoreRecordSessionState(core)
+                                    },
+                                    None -> (),
                                 },
-                                None -> (),
+                                _ -> (),
                             },
                             None -> (),
                         }
-                    } else ()
-                } else if (code == kvkReturn()) {
-                    let wins = cellGet(core.windows);
-                    match managerCoreFocusedIndex(core, now, frontmostKey) {
-                        Some(i) -> match listNthOpt(wins, i) {
-                            Some(curWin) if (!managerCoreIsFloating(core, curWin)) -> {
-                                let focusScreen = curWin.screenId;
-                                match listIndexOfBy(wins, (w: TrackedWindow) -> w.screenId == focusScreen && !managerCoreIsFloating(core, w)) {
-                                    Some(first) if (first != i) -> {
-                                        cellSet(core.windows, listSwapIndices(wins, i, first));
-                                        syncActiveVirtualStack(core);
-                                        let aliveOpt = if (managerCoreIsVirtual(core)) {
-                                            Some(listMap(cellGet(core.windowByKey), (pr) -> { let (kk, _) = pr; kk }))
-                                        } else None;
-                                        updateHistory(core, aliveOpt, Nil);
-                                        managerCoreTile(core, now, frontmostKey, effRev);
-                                        managerCoreRecordSessionState(core)
+                    } else if (code == kvkAnsiH()) {
+                        let nextR = maxFloat(managerCoreRatio(core) - @core.ratioStep, 0.2);
+                        managerCoreSetRatio(core, nextR);
+                        managerCoreTile(core, now, frontmostKey, effRev);
+                        managerCoreRecordSessionState(core)
+                    } else if (code == kvkAnsiL()) {
+                        let nextR = minFloat(managerCoreRatio(core) + @core.ratioStep, 0.8);
+                        managerCoreSetRatio(core, nextR);
+                        managerCoreTile(core, now, frontmostKey, effRev);
+                        managerCoreRecordSessionState(core)
+                    } else if (code == kvkAnsiComma()) {
+                        managerCoreSetMasters(core, managerCoreMasters(core) + 1);
+                        managerCoreTile(core, now, frontmostKey, effRev);
+                        managerCoreRecordSessionState(core)
+                    } else if (code == kvkAnsiPeriod()) {
+                        managerCoreSetMasters(core, maxInt(managerCoreMasters(core) - 1, 1));
+                        managerCoreTile(core, now, frontmostKey, effRev);
+                        managerCoreRecordSessionState(core)
+                    } else if (code == kvkSpace()) {
+                        managerCoreSetLayoutMode(core, (managerCoreLayoutMode(core) + 1) % 3);
+                        managerCoreTile(core, now, frontmostKey, effRev);
+                        managerCoreRecordSessionState(core)
+                    } else if (code == kvkAnsiJ() || code == kvkAnsiK()) {
+                        let wins = @core.windows;
+                        if (listLen(wins) > 1) {
+                            match managerCoreFocusedIndex(core, now, frontmostKey) {
+                                Some(i) -> match listNthOpt(wins, i) {
+                                    Some(curWin) -> {
+                                        let focusScreen = curWin.screenId;
+                                        let idxRev: Cell (List Int) = cell Nil;
+                                        let k = cell 0;
+                                        let cw = cell wins;
+                                        while (match @cw { Nil -> false, _ -> true }) {
+                                            match @cw {
+                                                Cons(w, wr) -> {
+                                                    let matchWin = w.screenId == focusScreen && (!shift || !managerCoreIsFloating(core, w));
+                                                    if (matchWin) idxRev <- Cons(@k, @idxRev) else ();
+                                                    k <- @k + 1;
+                                                    cw <- wr
+                                                },
+                                                Nil -> (),
+                                            }
+                                        };
+                                        let indices = listRev(@idxRev);
+                                        let ilen = listLen(indices);
+                                        if (ilen > 1) {
+                                            match listIndexOfBy(indices, (idx) -> idx == i) {
+                                                Some(p) -> {
+                                                    let step = if (code == kvkAnsiJ()) 1 else ilen - 1;
+                                                    let nextPos = (p + step) % ilen;
+                                                    match listNthOpt(indices, nextPos) {
+                                                        Some(nextIdx) ->
+                                                            if (shift) {
+                                                                let dir = if (code == kvkAnsiJ()) 1 else -1;
+                                                                if ((dir > 0 && p == ilen - 1) || (dir < 0 && p == 0)) {
+                                                                    let grp = listMap(indices, (idx) -> match listNthOpt(wins, idx) { Some(w) -> w, None -> curWin });
+                                                                    let rotated = if (dir > 0) {
+                                                                        match listNthOpt(grp, ilen - 1) {
+                                                                            Some(lastW) -> Cons(lastW, listRemoveAt(grp, ilen - 1)),
+                                                                            None -> grp,
+                                                                        }
+                                                                    } else match grp {
+                                                                        Cons(firstW, restG) -> listAppend(restG, [firstW]),
+                                                                        Nil -> grp,
+                                                                    };
+                                                                    let wCell = cell wins;
+                                                                    let ci = cell indices;
+                                                                    let cg = cell rotated;
+                                                                    while (match (@ci, @cg) { (Cons(_, _), Cons(_, _)) -> true, _ -> false }) {
+                                                                        match (@ci, @cg) {
+                                                                            (Cons(wi, ir), Cons(ww, gr)) -> {
+                                                                                wCell <- listReplaceAt(@wCell, wi, ww);
+                                                                                ci <- ir;
+                                                                                cg <- gr
+                                                                            },
+                                                                            _ -> (),
+                                                                        }
+                                                                    };
+                                                                    core.windows <- @wCell
+                                                                } else {
+                                                                    core.windows <- listSwapIndices(wins, i, nextIdx)
+                                                                };
+                                                                syncVirtualStackForScreen(core, focusScreen);
+                                                                let aliveOpt = if (managerCoreIsVirtual(core)) {
+                                                                    Some(listMap(@core.windowByKey, (pr) -> { let (kk, _) = pr; kk }))
+                                                                } else None;
+                                                                updateHistory(core, aliveOpt, Nil);
+                                                                managerCoreTile(core, now, frontmostKey, effRev);
+                                                                managerCoreRecordSessionState(core)
+                                                            } else {
+                                                                match listNthOpt(wins, nextIdx) {
+                                                                    Some(nextWin) -> {
+                                                                        emitFocus(core, nextWin, now, effRev);
+                                                                        managerCoreRecordSessionState(core)
+                                                                    },
+                                                                    None -> (),
+                                                                }
+                                                            },
+                                                        None -> (),
+                                                    }
+                                                },
+                                                None -> (),
+                                            }
+                                        } else ()
                                     },
-                                    _ -> (),
-                                }
+                                    None -> (),
+                                },
+                                None -> (),
+                            }
+                        } else ()
+                    } else if (code == kvkReturn()) {
+                        let wins = @core.windows;
+                        match managerCoreFocusedIndex(core, now, frontmostKey) {
+                            Some(i) -> match listNthOpt(wins, i) {
+                                Some(curWin) if (!managerCoreIsFloating(core, curWin)) -> {
+                                    let focusScreen = curWin.screenId;
+                                    match listIndexOfBy(wins, (w: TrackedWindow) -> w.screenId == focusScreen && !managerCoreIsFloating(core, w)) {
+                                        Some(first) if (first != i) -> {
+                                            core.windows <- listSwapIndices(wins, i, first);
+                                            syncVirtualStackForScreen(core, focusScreen);
+                                            let aliveOpt = if (managerCoreIsVirtual(core)) {
+                                                Some(listMap(@core.windowByKey, (pr) -> { let (kk, _) = pr; kk }))
+                                            } else None;
+                                            updateHistory(core, aliveOpt, Nil);
+                                            managerCoreTile(core, now, frontmostKey, effRev);
+                                            managerCoreRecordSessionState(core)
+                                        },
+                                        _ -> (),
+                                    }
+                                },
+                                _ -> (),
                             },
-                            _ -> (),
-                        },
-                        None -> (),
-                    }
-                } else ();
-                makeOutput(core, listRev(cellGet(effRev)), true, None, None)
-            },
+                            None -> (),
+                        }
+                    } else ();
+                    makeOutput(core, listRev(@effRev), true, None, None)
+                },
         }
     }
 }
+
+pub def managerCoreHandleKey(
+    core: ManagerCore,
+    code: Int,
+    shift: Bool,
+    now: Float,
+    trusted: Bool,
+    frontmostKey: Option Int64,
+    liveFrames: List (Int64, Rect)
+): ManagerActionOutput =
+    managerCoreHandleKeyWithPointer(core, code, shift, now, trusted, frontmostKey, liveFrames, None)
 
 pub def managerCoreApplyConfig(
     core: ManagerCore,
@@ -1956,17 +2470,17 @@ pub def managerCoreApplyConfig(
                     Nil -> (),
                 }
             };
-            if (cellGet(movedAny)) {
-                cellSet(core.suppressExternalFocusUntil, now + 0.5);
-                cellSet(core.windows, activeTrackedFromEngine(core));
+            if (cellGet(movedAny) || vwCount(core.virtualEngine) != oldCount) {
+                core.suppressExternalFocusUntil <- now + 0.5;
+                core.windows <- activeTrackedFromEngine(core);
                 if (trusted) {
                     managerCoreTile(core, now, frontmostKey, effRev);
                     match vwActiveFocused(core.virtualEngine, eqI64) {
-                        Some(nk) -> match mapGetI64(cellGet(core.windowByKey), nk) {
+                        Some(nk) -> match mapGetI64(@core.windowByKey, nk) {
                             Some(nw) -> emitFocus(core, nw, now, effRev),
                             None -> (),
                         },
-                        None -> if (listLen(cellGet(core.windows)) == 0) emitRelinquishFocus(core, effRev) else (),
+                        None -> if (listLen(vwActiveWindows(core.virtualEngine)) == 0) emitRelinquishFocus(core, effRev) else (),
                     }
                 } else ();
                 managerCoreRecordSessionState(core)
@@ -1980,41 +2494,56 @@ pub def managerCoreVirtualSpaceEntries(core: ManagerCore): List SpaceEntry = {
     let cnt = vwCount(core.virtualEngine);
     let act = vwActive(core.virtualEngine);
     let layouts = vwLayouts(core.virtualEngine);
-    let rev: Cell (List SpaceEntry) = cellNew(Nil);
-    let i = cellNew(0);
-    while (cellGet(i) < cnt) {
-        let idx = cellGet(i);
+    let rev: Cell (List SpaceEntry) = cell Nil;
+    let i = cell 0;
+    while (@i < cnt) {
+        let idx = @i;
         let wcnt = vwWindowCount(core.virtualEngine, idx);
         let isFull = match listNthOpt(layouts, idx) {
             Some(l) -> l.layoutMode == 2 && wcnt > 0,
             None -> false,
         };
-        cellSet(rev, Cons(SpaceEntry {
-            id: intToI64(idx + 1),
+        rev <- Cons(SpaceEntry {
+            id: idx + 1,
             isCurrent: idx == act,
+            isVisible: vwIsWorkspaceVisible(core.virtualEngine, idx),
             isFullscreen: isFull,
             windowCount: Some(wcnt),
-        }, cellGet(rev)));
-        cellSet(i, idx + 1)
+        }, @rev);
+        i <- idx + 1
     };
-    listRev(cellGet(rev))
+    listRev(@rev)
 }
 
 pub def managerCoreStatusSnapshot(core: ManagerCore, now: Float, frontmostKey: Option Int64): ManagerStatusSnapshot = {
-    let wins = cellGet(core.windows);
+    let wins = @core.windows;
     let focusedWin = match managerCoreFocusedIndex(core, now, frontmostKey) {
         Some(idx) -> listNthOpt(wins, idx),
         None -> match wins { Cons(h, _) -> Some(h), Nil -> None },
     };
+    let focusedScr =
+        if (managerCoreIsVirtual(core)) {
+            match vwFocusedScreen(core.virtualEngine) {
+                Some(sid) -> Some(sid),
+                None -> match focusedWin { Some(w) -> Some(w.screenId), None -> None },
+            }
+        } else match focusedWin {
+            Some(w) -> Some(w.screenId),
+            None -> @core.lastFocusedScreenId,
+        };
+    let winCount =
+        if (managerCoreIsVirtual(core)) listLen(vwActiveWindows(core.virtualEngine))
+        else listLen(wins);
     ManagerStatusSnapshot {
         isVirtualMode: managerCoreIsVirtual(core),
-        paused: cellGet(core.paused),
+        paused: @core.paused,
         layoutName: managerCoreLayoutName(core),
         activeWorkspace: vwActive(core.virtualEngine),
         workspaceCount: vwCount(core.virtualEngine),
-        windowCount: listLen(wins),
+        windowCount: winCount,
         focusedWindowKey: match focusedWin { Some(w) -> Some(w.key), None -> None },
-        focusedScreenId: match focusedWin { Some(w) -> Some(w.screenId), None -> None },
+        focusedScreenId: focusedScr,
+        screenWorkspaces: if (managerCoreIsVirtual(core)) vwScreenWorkspaces(core.virtualEngine) else Nil,
         virtualSpaceEntries: if (managerCoreIsVirtual(core)) managerCoreVirtualSpaceEntries(core) else Nil,
     }
 }

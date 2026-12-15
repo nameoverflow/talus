@@ -560,6 +560,7 @@ pub def vmPreviewImage(vm: SettingsViewModel, dark: Bool): Id NSObject = {
             cellSet(rev, Cons(SpaceEntry {
                 id: intToI64(idx + 1),
                 isCurrent: idx == 0,
+                isVisible: idx == 0,
                 isFullscreen: false,
                 windowCount: Some(wc),
             }, cellGet(rev)));
@@ -568,9 +569,9 @@ pub def vmPreviewImage(vm: SettingsViewModel, dark: Bool): Id NSObject = {
         listRev(cellGet(rev))
     } else {
         [
-            SpaceEntry { id: intToI64(1), isCurrent: true, isFullscreen: false, windowCount: None },
-            SpaceEntry { id: intToI64(2), isCurrent: false, isFullscreen: false, windowCount: None },
-            SpaceEntry { id: intToI64(3), isCurrent: false, isFullscreen: true, windowCount: None },
+            SpaceEntry { id: intToI64(1), isCurrent: true, isVisible: true, isFullscreen: false, windowCount: None },
+            SpaceEntry { id: intToI64(2), isCurrent: false, isVisible: false, isFullscreen: false, windowCount: None },
+            SpaceEntry { id: intToI64(3), isCurrent: false, isVisible: false, isFullscreen: true, windowCount: None },
         ]
     };
     let vals = StatusValues {
@@ -946,7 +947,7 @@ def buildLayoutTab(ctrl: SettingsWindowController, bag: UIRetainBag, width: Floa
 
     let pfx = vmModifierSymbolPrefix(vm);
     let cheat1 = pfx + "J / K 切换焦点    " + pfx + "⇧J / ⇧K 交换顺序    " + pfx + "Return 置为主窗    " + pfx + "Space 切换布局";
-    let cheat2 = pfx + "H / L 调整主区比例    " + pfx + ", / . 增减主区窗口    " + pfx + "T 浮动/平铺    " + pfx + "P 暂停";
+    let cheat2 = pfx + "H / L 主区比例    " + pfx + ", / . 主区窗数    " + pfx + "[ / ] 切屏    " + pfx + "T 浮动    " + pfx + "P 暂停";
     nsViewAddSubview(c1, idPtrKept(bag, makeLabel(cheat1, cgRect(14.0, cy1 + 36.0, contentW - 28.0, 18.0), nsFontMonospaced(11.0, kFontWeightRegular()), nsColorSecondaryLabel())));
     nsViewAddSubview(c1, idPtrKept(bag, makeLabel(cheat2, cgRect(14.0, cy1 + 58.0, contentW - 28.0, 18.0), nsFontMonospaced(11.0, kFontWeightRegular()), nsColorSecondaryLabel())));
     cellSet(y, cellGet(y) + card1H + 14.0);

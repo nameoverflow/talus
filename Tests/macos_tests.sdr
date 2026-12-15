@@ -367,9 +367,9 @@ def testStatusRender(): Result Void String = withAutoreleasePool(() -> {
     assertTrue("status icon is 18x18", floatNear(iconSz.w, 18.0, 0.01) && floatNear(iconSz.h, 18.0, 0.01))?;
 
     let spaces = [
-        SpaceEntry { id: intToI64(1), isCurrent: true, isFullscreen: false, windowCount: Some(2) },
-        SpaceEntry { id: intToI64(2), isCurrent: false, isFullscreen: false, windowCount: Some(1) },
-        SpaceEntry { id: intToI64(3), isCurrent: false, isFullscreen: false, windowCount: Some(0) },
+        SpaceEntry { id: intToI64(1), isCurrent: true, isVisible: true, isFullscreen: false, windowCount: Some(2) },
+        SpaceEntry { id: intToI64(2), isCurrent: false, isVisible: true, isFullscreen: false, windowCount: Some(1) },
+        SpaceEntry { id: intToI64(3), isCurrent: false, isVisible: false, isFullscreen: false, windowCount: Some(0) },
     ];
     let baseCfg = defaultConfig();
     let cfg = Configuration {

@@ -87,6 +87,7 @@ pub def parseSpaceEntries(currentId: Int64, rawItems: List RawSpaceItem): Option
                     cellSet(accRev, Cons(SpaceEntry {
                         id: item.id,
                         isCurrent: item.id == currentId,
+                        isVisible: item.id == currentId,
                         isFullscreen: item.spaceType == 4,
                         windowCount: None,
                     }, cellGet(accRev)))

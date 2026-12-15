@@ -103,8 +103,14 @@ Cycle layout:
 Toggle floating for the focused window.
 .It Ic <Mod>+P
 Pause or resume tiling (restores parked windows while paused).
+.It Ic <Mod>+[ / ]
+Focus previous / next physical display in left-to-right spatial order.
+.It Ic <Mod>+Shift+[ / ]
+Move the focused window to the previous / next display's workspace
+.Pq when Va mode = \(dqvirtual\(dq .
 .It Ic <Mod>+1..9
-Switch to virtual workspace 1..count
+Switch the focused display to virtual workspace 1..count; if that workspace
+is already displayed on another monitor, swap the two displays' workspaces
 .Pq when Va mode = \(dqvirtual\(dq .
 .It Ic <Mod>+Shift+1..9
 Move the focused window to virtual workspace 1..count

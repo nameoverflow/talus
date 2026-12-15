@@ -22,13 +22,14 @@ use util.{
 pub data SpaceEntry {
     id: Int64,
     isCurrent: Bool,
+    isVisible: Bool,
     isFullscreen: Bool,
     windowCount: Option Int,
 }
 
 pub instance Eq SpaceEntry {
     def eq(a: SpaceEntry, b: SpaceEntry): Bool =
-        a.id == b.id && a.isCurrent == b.isCurrent && a.isFullscreen == b.isFullscreen
+        a.id == b.id && a.isCurrent == b.isCurrent && a.isVisible == b.isVisible && a.isFullscreen == b.isFullscreen
         && optEqBy(a.windowCount, b.windowCount, (x, y) -> x == y)
 }
 
@@ -116,6 +117,7 @@ pub data StatusPart {
     text: String,
     style: Option StatusSegmentStyle,
     isCurrent: Bool,
+    isVisibleOther: Bool,
     workspaceIndex: Option Int,
     symbolName: Option String,
 }
@@ -125,6 +127,7 @@ pub instance Eq StatusPart {
         a.text == b.text
         && optEqBy(a.style, b.style, (x, y) -> x == y)
         && a.isCurrent == b.isCurrent
+        && a.isVisibleOther == b.isVisibleOther
         && optEqBy(a.workspaceIndex, b.workspaceIndex, (x, y) -> x == y)
         && optEqBy(a.symbolName, b.symbolName, (x, y) -> x == y)
 }
@@ -183,6 +186,7 @@ pub def statusExportToJson(exp: StatusExport): String = {
                 ("id", VInt(e.id)),
                 ("isCurrent", VBool(e.isCurrent)),
                 ("isFullscreen", VBool(e.isFullscreen)),
+                ("isVisible", VBool(e.isVisible)),
             ];
             let fs = match e.windowCount {
                 Some(wc) -> listAppend(base, [("windowCount", VInt(intToI64(wc)))]),
@@ -251,7 +255,10 @@ pub def renderStatus(format: String, values: StatusValues): String = {
                             None -> intToStr(i + 1),
                         };
                         let number = label + (if (item.isFullscreen) "•" else "");
-                        let formatted = if (item.isCurrent) "[" + number + "]" else number;
+                        let formatted =
+                            if (item.isCurrent) "[" + number + "]"
+                            else if (item.isVisible) "(" + number + ")"
+                            else number;
                         cellSet(partsRev, Cons(formatted, cellGet(partsRev)));
                         cellSet(idx, i + 1);
                         cellSet(cur, r)
@@ -476,6 +483,7 @@ pub def parseStatusMarkup(
                     text: clean,
                     style: Some(cellGet(styleCell)),
                     isCurrent: current,
+                    isVisibleOther: false,
                     workspaceIndex: workspaceIndex,
                     symbolName: None,
                 }, cellGet(resRev)));
@@ -605,6 +613,7 @@ pub def parseStatusMarkup(
                                     text: "",
                                     style: Some(curStyle),
                                     isCurrent: current,
+                                    isVisibleOther: false,
                                     workspaceIndex: workspaceIndex,
                                     symbolName: Some(sym),
                                 }, cellGet(resRev)));
@@ -681,6 +690,7 @@ pub def templateStatusParts(
             text: clean,
             style: Some(style),
             isCurrent: isCur,
+            isVisibleOther: false,
             workspaceIndex: wsIdx,
             symbolName: None,
         }]
@@ -711,8 +721,9 @@ pub def templateStatusParts(
                         let idxStr = intToStr(i + 1);
                         let fsStr = if (entry.isFullscreen) "•" else "";
                         let occStr = if (!entry.isCurrent && isOccupied) "•" else "";
+                        let isVisibleOther = entry.isVisible && !entry.isCurrent;
                         let wsTemplate = if (entry.isCurrent) cfg.workspaceCurrent else cfg.workspaceOther;
-                        let isDim = !entry.isCurrent && (match entry.windowCount { Some(0) -> true, _ -> false });
+                        let isDim = !entry.isCurrent && !entry.isVisible && (match entry.windowCount { Some(0) -> true, _ -> false });
                         let entryStyle = StatusSegmentStyle {
                             foreground: inherited.foreground,
                             background: inherited.background,
@@ -721,7 +732,7 @@ pub def templateStatusParts(
                             dimmed: if (isDim) true else inherited.dimmed,
                             boxStyle: inherited.boxStyle,
                         };
-                        let subParts = parseStatusMarkup(
+                        let rawSubParts = parseStatusMarkup(
                             wsTemplate,
                             cfg.statusFonts,
                             cfg.statusFontSize,
@@ -736,6 +747,7 @@ pub def templateStatusParts(
                                             text: "",
                                             style: Some(st),
                                             isCurrent: entry.isCurrent,
+                                            isVisibleOther: isVisibleOther,
                                             workspaceIndex: Some(i),
                                             symbolName: Some(iconSpec),
                                         }])
@@ -749,6 +761,16 @@ pub def templateStatusParts(
                                 else if (token == "occupied") Some(mkLiteral(occStr, st, entry.isCurrent, Some(i)))
                                 else None
                         );
+                        let subParts = if (isVisibleOther) {
+                            listMap(rawSubParts, (p: StatusPart) -> StatusPart {
+                                text: p.text,
+                                style: p.style,
+                                isCurrent: p.isCurrent,
+                                isVisibleOther: true,
+                                workspaceIndex: p.workspaceIndex,
+                                symbolName: p.symbolName,
+                            })
+                        } else rawSubParts;
                         let cp = cellNew(subParts);
                         while (match cellGet(cp) { Nil -> false, _ -> true }) {
                             match cellGet(cp) { Cons(p, pr) -> { cellSet(outRev, Cons(p, cellGet(outRev))); cellSet(cp, pr) }, Nil -> () }
@@ -812,11 +834,13 @@ pub def templateStatusParts(
                             && optEqBy(part.symbolName, None, (x, y) -> x == y)
                             && optEqBy(last.style, part.style, (x, y) -> x == y)
                             && last.isCurrent == part.isCurrent
+                            && last.isVisibleOther == part.isVisibleOther
                             && optEqBy(last.workspaceIndex, part.workspaceIndex, (x, y) -> x == y)) -> {
                         let combined = StatusPart {
                             text: last.text + part.text,
                             style: last.style,
                             isCurrent: last.isCurrent,
+                            isVisibleOther: last.isVisibleOther,
                             workspaceIndex: last.workspaceIndex,
                             symbolName: None,
                         };

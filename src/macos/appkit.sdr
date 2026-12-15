@@ -317,6 +317,44 @@ pub def nsScreenForId(screenId: Int): Option Ptr = {
     }
 }
 
+/// Return the physical display ID (`NSScreenNumber`) containing the current mouse pointer.
+/// Uses Cocoa global bottom-left coordinates directly (`NSEvent.mouseLocation` vs `NSScreen.frame`).
+pub def screenIdUnderPointer(): Option Int = {
+    let pt: CGPoint = nsEventMouseLocation();
+    let screens = msgSend0(objcClass("NSScreen"), objcSel("screens"));
+    let n = nsArrayCount(screens);
+    let strictMatch: Cell (Option Int) = cell None;
+    let inclusiveMatch: Cell (Option Int) = cell None;
+    let i = cell 0;
+    while (@i < n && (match @strictMatch { None -> true, Some(_) -> false })) {
+        let idx = @i;
+        let scr = nsArrayObjectAt(screens, idx);
+        let f: CGRect = msgSendRect0(scr, objcSel("frame"));
+        let desc = msgSend0(scr, objcSel("deviceDescription"));
+        let sid = match nsNumberIntOpt(nsDictGet(desc, "NSScreenNumber")) {
+            Some(v) -> v,
+            None -> idx,
+        };
+        let minX = f.origin.x;
+        let maxX = f.origin.x + f.size.w;
+        let minY = f.origin.y;
+        let maxY = f.origin.y + f.size.h;
+        if (pt.x >= minX && pt.x < maxX && pt.y >= minY && pt.y < maxY) {
+            strictMatch <- Some(sid)
+        } else if (pt.x >= minX && pt.x <= maxX && pt.y >= minY && pt.y <= maxY) {
+            match @inclusiveMatch {
+                None -> inclusiveMatch <- Some(sid),
+                Some(_) -> (),
+            }
+        } else ();
+        i <- idx + 1
+    };
+    match @strictMatch {
+        Some(sid) -> Some(sid),
+        None -> @inclusiveMatch,
+    }
+}
+
 // ---------------------------------------------------------------------------
 // NSApplication, NSEvent, Appearance, PNG Export
 // ---------------------------------------------------------------------------
