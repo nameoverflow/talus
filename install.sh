@@ -352,13 +352,24 @@ case "$ACTION" in
         ;;
 esac
 
-# 10. Launch or relaunch Talus.app
+# 10. Launch or relaunch Talus.app with the real macOS login user's HOME
+# (prevents sudo or isolated subshell HOME overrides from hijacking ~/.talus.toml)
+launch_talus() {
+    launch_user="${SUDO_USER:-$(id -un)}"
+    real_home="$(dscl . -read "/Users/${launch_user}" NFSHomeDirectory 2>/dev/null | awk '/^NFSHomeDirectory:/ { print $2 }')"
+    [ -n "$real_home" ] && [ -d "$real_home" ] || real_home="$HOME"
+    if [ "$(id -u)" -eq 0 ] && [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != "root" ]; then
+        sudo -u "$SUDO_USER" env HOME="$real_home" open -g "$APP_PATH" </dev/null >/dev/null 2>&1 || true
+    else
+        env HOME="$real_home" open -g "$APP_PATH" </dev/null >/dev/null 2>&1 || true
+    fi
+}
+
 if [ "$NO_LAUNCH" != "1" ]; then
+    launch_talus
     if [ "$WAS_RUNNING" = "1" ]; then
-        open -g "$APP_PATH" </dev/null >/dev/null 2>&1 || true
         say "Relaunched Talus.app."
     else
-        open -g "$APP_PATH" </dev/null >/dev/null 2>&1 || true
         say "Launched Talus.app."
         if [ "$ACTION" = "install" ]; then
             say "On first launch, grant Accessibility access in System Settings -> Privacy & Security -> Accessibility."
