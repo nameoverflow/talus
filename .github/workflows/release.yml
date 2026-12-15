@@ -230,7 +230,11 @@ jobs:
           fi
 
           cat <<EOF > dist/RELEASE_NOTES.md
-          ### macOS Installation (Apple Silicon)
+          ### macOS Installation / Update (Apple Silicon)
+
+          \`\`\`sh
+          curl -fsSL https://raw.githubusercontent.com/nameoverflow/talus/main/install.sh | sh
+          \`\`\`
 
           - **DMG**: Download \`${DMG_NAME}\`, open it, and drag **Talus.app** into **Applications**.
           - **ZIP**: Download \`${ZIP_NAME}\`, extract it, and move **Talus.app** to \`/Applications\`.

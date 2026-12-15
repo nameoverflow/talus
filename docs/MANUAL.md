@@ -21,11 +21,15 @@
 - **Operating System**: macOS 15.0 (Sequoia) or later on Apple Silicon (`arm64`).
 - **System Integrity Protection (SIP)**: Remains **fully enabled**. Talus uses only standard Accessibility (`AXUIElement`), Carbon global hotkeys, AppKit, `SMAppService`, and read-only WindowServer/SkyLight queries.
 
-### Option A — Prebuilt Release
+### Option A — One-Line Install / Update (Recommended)
 
-1. Download `Talus-macos-arm64.zip` (and optional `.sha256`) from [GitHub Releases](https://github.com/nameoverflow/talus/releases).
-2. Extract the archive and move `Talus.app` into `/Applications/Talus.app`.
-3. Launch `/Applications/Talus.app`. Because release builds are ad-hoc signed without Apple notarization, macOS Gatekeeper may ask you to confirm via **System Settings → Privacy & Security → Open Anyway**.
+```sh
+curl -fsSL https://raw.githubusercontent.com/nameoverflow/talus/main/install.sh | sh
+```
+
+The script verifies macOS 15+ Apple Silicon, resolves the latest GitHub Release (or `TALUS_VERSION=vX.Y.Z`), checks the installed `/Applications/Talus.app` version (skipping when up to date unless `--force` is passed), validates `SHA256SUMS.txt` and the official `Developer ID` signature (`codesign --verify --deep --strict`), gracefully stops any running Talus instance, atomically replaces `/Applications/Talus.app`, and relaunches it.
+
+You can also download `Talus-<version>-macOS-arm64.dmg` or `Talus-<version>-macOS-arm64.zip` manually from [GitHub Releases](https://github.com/nameoverflow/talus/releases) and drag `Talus.app` into `/Applications`. Official releases are signed with Apple Developer ID and notarized by Apple.
 
 ### Option B — Build from Source
 

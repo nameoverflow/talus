@@ -60,9 +60,16 @@
 
 ## Quick Start
 
-### 1. Download or Build
+### 1. Install or Update (One-Line)
 
-- **Prebuilt Apple Silicon app**: Download `Talus-macos-arm64.zip` from [GitHub Releases](https://github.com/nameoverflow/talus/releases), unzip, and move `Talus.app` to `/Applications`. (Ad-hoc signed, not notarized; allow on first launch via System Settings → Privacy & Security if prompted.)
+Install or update the **Apple Developer ID signed & notarized** Apple Silicon release directly to `/Applications/Talus.app` (verifies `SHA256SUMS.txt` and `codesign --verify --deep --strict`, gracefully restarts if already running):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/nameoverflow/talus/main/install.sh | sh
+```
+
+- **Pin a version / force reinstall / dry-run**: `TALUS_VERSION=v0.1.2 curl -fsSL https://raw.githubusercontent.com/nameoverflow/talus/main/install.sh | sh` (supports `--force`, `--dry-run`, `--no-launch`).
+- **Manual download**: Grab `Talus-<version>-macOS-arm64.dmg` or `Talus-<version>-macOS-arm64.zip` from [GitHub Releases](https://github.com/nameoverflow/talus/releases) and place `Talus.app` in `/Applications`.
 - **Build from source** (requires macOS 15+, Xcode Command Line Tools, and [`sidra`](https://github.com/sidra-lang/sidra.sdr)):
 
 ```sh
@@ -198,4 +205,4 @@ make settings-preview                # Renders 2x Retina dark/light Settings scr
 make dist                            # Builds clean ad-hoc signed build/Talus-macos.zip
 ```
 
-GitHub Actions (`.github/workflows/release.yml`) bootstraps `sidra` on `macos-15`, verifies `make all test status-cleanup-test app CODESIGN_IDENTITY=-`, validates the packaged ZIP (`codesign --verify --deep --strict`, `lipo -archs = arm64`, bundle version), and publishes releases automatically on `vMAJOR.MINOR.PATCH` tags.
+GitHub Actions (`.github/workflows/release.yml`) bootstraps `sidra` on `macos-15` (with toolchain caching), runs `make check && make all test man-lint`, signs `Talus.app` and the `.dmg` with Apple Developer ID (Hardened Runtime + timestamp), notarizes and staples both with Apple `notarytool`, and publishes `.dmg`, `.zip`, and `SHA256SUMS.txt` automatically on `v*` tags (or manual `workflow_dispatch`).
