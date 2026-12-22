@@ -4,9 +4,9 @@ entry = "src/main.sdr"
 src_dir = "src"
 
 [deps]
-objc = { git = "github.com/sidra-lang/objc.sdr", version = "0.2.0" }
-toml = { git = "github.com/sidra-lang/toml.sdr", version = "0.2.0" }
-json = { git = "github.com/sidra-lang/json.sdr", version = "0.2.0" }
+objc = { git = "github.com/sidra-lang/objc.sdr", rev = "b63548a2ce34824d9bd040474a5215ab442ed46c" }
+toml = { git = "github.com/sidra-lang/toml.sdr", version = "0.2.1" }
+json = { git = "github.com/sidra-lang/json.sdr", version = "0.2.1" }
 
 [target.native]
 link_flags = [

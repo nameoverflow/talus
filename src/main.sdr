@@ -4,15 +4,14 @@ use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
 use std.list.{listLen, listRev, listFilter, listMap, listAny, listAppend}
 use std.str.{intToStr, parseInt, strStartsWith, strEndsWith, strSplitChar, strJoin, strTrim}
-use std.sync.{Chan, chanUnbounded, chanSend, chanRecv, chanTryRecv}
-use std.task.{Task, spawn, await}
-use std.actor.{Actor, actorCall}
+use std.conc.{Chan, chanUnbounded, chanSend, chanRecv, chanTryRecv, Task, spawn, await, Actor, actorCall}
 use sys.env.{args, getEnv}
 use sys.fs.{fileExists, mkdirAll, writeFileAtomic, fileMtimeMs}
 use sys.io.{eprintLn}
 use sys.proc.{exit, command, cmdEnv, cmdEnvMode, OverrideEnv, spawn as procSpawn}
 use sys.time.{nowMs}
 use sys.ffi.{fnPtrRaw, fnPtrTyped}
+use sys.gc
 use objc.{
     Id, NSObject,
     objcClass, objcSel, idAdopt, idRetain, withId, withAutoreleasePool,
@@ -45,7 +44,8 @@ use manager.{
     ManagerCore, ScreenSpec, CandidateWindow, WindowEffect,
     EffSetFrame, EffSetPosition, EffFocus, EffRelinquishFocus,
     ManagerActionOutput, ManagerStatusSnapshot,
-    managerCoreNew, managerCoreClose, managerCoreRefresh, managerCoreHandleKeyWithPointer,
+    managerCoreNew, managerCoreClose, managerCoreRefresh, managerCoreRefreshWithFrontmostPid,
+    managerCoreHandleKeyWithPointer,
     managerCoreSwitchWorkspaceOnScreen, managerCoreMoveWindowToWorkspaceWithPointer,
     managerCoreHandleAxFocus, managerCoreHandleAppActivated,
     managerCoreRememberFocus, managerCoreNotePointerScreen,
@@ -355,13 +355,13 @@ def managerMakeGoal(m: Manager, key: Int64, pid: Int, target: Rect, resizable: B
     WindowGoal { key: key, pid: pid, target: target, resizable: resizable, parking: isPark }
 }
 
-def managerCurrentFrontmostKey(m: Manager, includePending: Bool, cache: Bool): Option Int64 =
+def managerCurrentFrontmostState(m: Manager, includePending: Bool, cache: Bool): (Option Int, Option Int64) =
     if (includePending) {
         match executorFocusKey(m.executor) {
-            Some(k) -> Some(k),
-            None -> managerCurrentFrontmostKey(m, false, cache),
+            Some(k) -> (executorFocusPid(m.executor), Some(k)),
+            None -> managerCurrentFrontmostState(m, false, cache),
         }
-    } else if (!managerCanDiscover()) None
+    } else if (!managerCanDiscover()) (None, None)
     else {
         let pidOpt = match frontmostPid() {
             Some(p) -> Some(p),
@@ -379,11 +379,16 @@ def managerCurrentFrontmostKey(m: Manager, includePending: Bool, cache: Bool): O
                 if (cache) {
                     match kOpt { Some(k) -> cellSet(m.confirmedFocusKey, Some(k)), None -> () }
                 } else ();
-                kOpt
+                (Some(pid), kOpt)
             },
-            _ -> None,
+            _ -> (None, None),
         }
     }
+
+def managerCurrentFrontmostKey(m: Manager, includePending: Bool, cache: Bool): Option Int64 = {
+    let (_, kOpt) = managerCurrentFrontmostState(m, includePending, cache);
+    kOpt
+}
 
 def managerApplyOutput(m: Manager, out: ManagerActionOutput): Void = {
     cellSet(m.paused, out.paused);
@@ -850,13 +855,13 @@ def managerHandleDiscoveryBatch(m: Manager, msg: DiscoveryBatchMsg): Void = {
                 match cellGet(m.onStaleTCC) { Some(cb) -> cb(), None -> () }
             } else ();
 
-            let frontmost = managerCurrentFrontmostKey(m, true, true);
+            let (frontPidOpt, frontmost) = managerCurrentFrontmostState(m, true, true);
             let candidates = listMap(cellGet(m.candidatesByKey), (p: (Int64, CandidateWindow)) -> { let (_, c) = p; c });
             let traceEv = match getEnv("TALUS_TRACE_EVENTS") { Some(v) -> v == "1", None -> false };
-            let out = managerCoreRefresh(
+            let out = managerCoreRefreshWithFrontmostPid(
                 m.core, msg.requestedForce, nowSec(), msg.screens, candidates,
                 res.busyPids, res.visibleWindowIds, res.existingWindowIds,
-                res.deadHandles, res.eligibleVisibleWindowExists, frontmost, traceEv
+                res.deadHandles, res.eligibleVisibleWindowExists, frontmost, frontPidOpt, traceEv
             );
             managerApplyOutput(m, out);
             match cellGet(m.onStatusChanged) { Some(cb) -> cb(), None -> () };
@@ -869,9 +874,9 @@ def managerHandleDiscoveryBatch(m: Manager, msg: DiscoveryBatchMsg): Void = {
     } else ()
 }
 
-def managerHandleAxFocus(m: Manager): Void = {
+def managerHandleAxFocus(m: Manager, eventPidOpt: Option Int): Void = {
     let actual = managerCurrentFrontmostKey(m, false, false);
-    let actualPid = match actual { Some(k) -> mapI64Get(cellGet(m.pidByKey), k), None -> None };
+    let actualPid = match actual { Some(k) -> mapI64Get(cellGet(m.pidByKey), k), None -> eventPidOpt };
     if (!managerDeferFocusEvent(m, actual, actualPid)) {
         cellSet(m.confirmedFocusKey, actual);
         let liveFrames = match actual {
@@ -886,7 +891,11 @@ def managerHandleAxFocus(m: Manager): Void = {
                 },
                 Some(_) -> (),
             },
-            None -> (),
+            // A brand-new focused window may not be in `st.elements` yet; schedule discovery for its PID.
+            None -> match eventPidOpt {
+                Some(pid) if (pid > 0 && pid != m.ownPid) -> managerScheduleRefresh(m, Some(pid)),
+                _ -> (),
+            },
         };
         let out = managerCoreHandleAxFocus(m.core, nowSec(), axIsProcessTrusted(), isSessionScreenLocked(), actual, liveFrames);
         managerApplyOutput(m, out);
@@ -907,9 +916,15 @@ def managerHandleAppActivated(m: Manager, appPtr: Ptr): Void = {
             Some(front) -> msgSendInt0(front, objcSel("processIdentifier")),
         };
         if (frontPid == pid) {
+            let bundleId = fromNSStringPtr(msgSend0Opt(appPtr, objcSel("bundleIdentifier")));
+            let isIgnored = strLen(bundleId) > 0 && listContainsBy(cellGet(m.ignoredApps), bundleId, eqStr);
             let appFocused = if (managerCanDiscover()) executorFocusedKeyForPid(m.executor, pid) else None;
             if (!managerDeferFocusEvent(m, appFocused, Some(pid))) {
                 cellSet(m.confirmedFocusKey, appFocused);
+                match appFocused {
+                    None if (!isIgnored) -> managerScheduleRefresh(m, Some(pid)),
+                    _ -> (),
+                };
                 let liveFrames = match appFocused {
                     Some(fk) if (!listContainsBy(cellGet(m.activeWindowKeys), fk, eqI64)) -> managerCollectLiveFrames(m, false),
                     _ -> Nil,
@@ -988,16 +1003,17 @@ def axObserverCallback(_obs: Ptr, element: Ptr, notif: Option Ptr, _refcon: Opti
         None -> (),
         Some(m) -> {
             let name = fromNSStringPtr(notif);
+            let pid = withAlloca(4, (buf) -> {
+                scopedPtrWriteI32Le(buf, 0, 0);
+                let _ = c_AXUIElementGetPidRaw(element, buf);
+                scopedPtrReadI32Le(buf, 0)
+            });
+            let pidOpt = if (pid == 0) None else Some(pid);
             if (name == "AXFocusedWindowChanged") {
-                managerHandleAxFocus(m)
+                managerHandleAxFocus(m, pidOpt)
             } else {
-                let pid = withAlloca(4, (buf) -> {
-                    scopedPtrWriteI32Le(buf, 0, 0);
-                    let _ = c_AXUIElementGetPidRaw(element, buf);
-                    scopedPtrReadI32Le(buf, 0)
-                });
                 managerRememberFocus(m);
-                managerScheduleRefresh(m, if (pid == 0) None else Some(pid))
+                managerScheduleRefresh(m, pidOpt)
             }
         },
     }

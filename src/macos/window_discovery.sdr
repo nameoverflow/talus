@@ -5,7 +5,7 @@
 
 use std.option.{Option, Some, None}
 use std.list.{listLen, listRev, listFilter, listAppend}
-use std.task.{Task, await}
+use std.conc.{Task, await}
 use objc.{objcSel, msgSend0, msgSendInt0, msgSendI64_0, msgSendBool0, fromNSStringPtr}
 use util.{eqInt, eqStr, listContainsBy}
 use layout.{Rect, rectNew}

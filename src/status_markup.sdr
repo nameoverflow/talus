@@ -27,8 +27,8 @@ pub data SpaceEntry {
     windowCount: Option Int,
 }
 
-pub instance Eq SpaceEntry {
-    def eq(a: SpaceEntry, b: SpaceEntry): Bool =
+instance Eq SpaceEntry {
+    def (==)(a: SpaceEntry, b: SpaceEntry): Bool =
         a.id == b.id && a.isCurrent == b.isCurrent && a.isVisible == b.isVisible && a.isFullscreen == b.isFullscreen
         && optEqBy(a.windowCount, b.windowCount, (x, y) -> x == y)
 }
@@ -52,8 +52,8 @@ pub data StatusBoxType {
     BoxVBoth,
 }
 
-pub instance Eq StatusBoxType {
-    def eq(a: StatusBoxType, b: StatusBoxType): Bool = match (a, b) {
+instance Eq StatusBoxType {
+    def (==)(a: StatusBoxType, b: StatusBoxType): Bool = match (a, b) {
         (BoxFull, BoxFull) -> true,
         (BoxBottom, BoxBottom) -> true,
         (BoxTop, BoxTop) -> true,
@@ -70,8 +70,8 @@ pub data StatusBoxStyle {
     radius: Option Float,
 }
 
-pub instance Eq StatusBoxStyle {
-    def eq(a: StatusBoxStyle, b: StatusBoxStyle): Bool =
+instance Eq StatusBoxStyle {
+    def (==)(a: StatusBoxStyle, b: StatusBoxStyle): Bool =
         a.boxType == b.boxType
         && a.width == b.width
         && optEqBy(a.color, b.color, (x, y) -> x == y)
@@ -94,8 +94,8 @@ pub data StatusSegmentStyle {
     boxStyle: Option StatusBoxStyle,
 }
 
-pub instance Eq StatusSegmentStyle {
-    def eq(a: StatusSegmentStyle, b: StatusSegmentStyle): Bool =
+instance Eq StatusSegmentStyle {
+    def (==)(a: StatusSegmentStyle, b: StatusSegmentStyle): Bool =
         optEqBy(a.foreground, b.foreground, (x, y) -> x == y)
         && optEqBy(a.background, b.background, (x, y) -> x == y)
         && optEqBy(a.font, b.font, (x, y) -> x == y)
@@ -122,8 +122,8 @@ pub data StatusPart {
     symbolName: Option String,
 }
 
-pub instance Eq StatusPart {
-    def eq(a: StatusPart, b: StatusPart): Bool =
+instance Eq StatusPart {
+    def (==)(a: StatusPart, b: StatusPart): Bool =
         a.text == b.text
         && optEqBy(a.style, b.style, (x, y) -> x == y)
         && a.isCurrent == b.isCurrent
@@ -145,8 +145,8 @@ pub data StatusWorkspaceHitRegion {
     rect: Rect,
 }
 
-pub instance Eq StatusWorkspaceHitRegion {
-    def eq(a: StatusWorkspaceHitRegion, b: StatusWorkspaceHitRegion): Bool =
+instance Eq StatusWorkspaceHitRegion {
+    def (==)(a: StatusWorkspaceHitRegion, b: StatusWorkspaceHitRegion): Bool =
         a.index == b.index && a.rect == b.rect
 }
 

@@ -5,8 +5,8 @@ use std.result.{Result, Ok, Err}
 use std.list.{listLen, listAny, listMap}
 use std.str.{intToStr, strJoin}
 use std.math.{abs}
-use std.sync.{AtomicInt, atomicNew, atomicLoad, atomicAdd, Chan, chanUnbounded, chanTryRecv}
-use std.task.{sleepMs}
+use std.conc.{AtomicInt, atomicNew, atomicLoad, atomicAdd, Chan, chanUnbounded, chanTryRecv}
+use sys.time.{sleepMs}
 use sys.io.{eprintLn}
 use sys.fs.{mkdirAll, writeFile, removeFile}
 use sys.proc.{exit}
@@ -33,11 +33,12 @@ use config.{
 use virtual_workspaces.{
     PersistedWorkspaceSession, emptyPersistedSession, loadPersistedSessionFromPath,
     persistedSessionToJson, persistedSessionFromJson, sessionScreenWorkspaces,
+    savePersistedSessionToPath, buildPersistedSession,
     SwitchNoOp, SwitchFocusScreen, SwitchReplaced, SwitchSwapped,
     vwNew, vwSeedFromCurrentDesktop, vwActiveWindows, vwVisibleWindows, vwInactiveWindows,
     vwActiveFocused, vwScreenWorkspaces, vwFocusedScreen, vwWorkspaceForScreen, vwSyncScreens,
     vwSwitchWorkspaceOnScreen, vwResizeCount,
-    vwMoveWindow, vwWindowCount, vwSwitchTo, vwReconcile
+    vwMoveWindow, vwWindowCount, vwSwitchTo, vwReconcile, vwReconcileWithFollow
 }
 use session_writer.{
     sessionWriterNew, sessionWriterSubmit, sessionWriterFlush, sessionWriterFailed, sessionWriterStop
@@ -52,7 +53,8 @@ use status_commands.{
 use manager.{
     ScreenSpec, CandidateWindow, WindowEffect, EffSetFrame, EffSetPosition, EffFocus, EffRelinquishFocus,
     kvkSpace, kvkAnsiT, kvkAnsiP, kvkAnsiLeftBracket, kvkAnsiRightBracket,
-    managerCoreNew, managerCoreRefresh, managerCoreMoveWindowToWorkspace,
+    managerCoreNew, managerCoreRefresh, managerCoreRefreshWithFrontmostPid,
+    managerCoreMoveWindowToWorkspace,
     managerCoreSwitchWorkspace, managerCoreSwitchWorkspaceOnScreen,
     managerCoreMoveWindowToWorkspaceWithPointer, managerCoreHandleKeyWithPointer,
     managerCoreBeginFocusDelivery, managerCoreCancelFocusDelivery,
@@ -762,6 +764,202 @@ def testMultiMonitor(): Result Void String = {
     Ok(())
 }
 
+def testNewWindowFollowFocus(): Result Void String = {
+    // 1. VirtualWorkspaceEngine vwReconcileWithFollow unit checks
+    let eng = vwNew(4, 0.5, 1);
+    vwSeedFromCurrentDesktop(eng, ["term"], Some("term"), (_) -> None, (_) -> None, (_, _) -> None, eqStr);
+    // Background window assigned to hidden ws 2 (shouldFollow = false): stays on ws 0, reported in autoShifted
+    let rBg = vwReconcileWithFollow(
+        eng, ["term", "bg"], Some("term"),
+        (k) -> if (k == "bg") Some(2) else None,
+        (_, _) -> true,
+        (k) -> k == "bg" && false,
+        eqStr
+    );
+    assertTrue("bg window stays on ws 0 and autoShifted",
+        rBg.changed && vwWindowCount(eng, 2) == 1
+        && listEqualsBy(rBg.autoShifted, ["bg"], eqStr)
+        && listLen(rBg.followedNew) == 0
+        && optEqBy(vwActiveFocused(eng, eqStr), Some("term"), eqStr))?;
+
+    // Foreground window assigned to hidden ws 1 (shouldFollow = true): switches to ws 1 BEFORE routing
+    let rFg = vwReconcileWithFollow(
+        eng, ["term", "bg", "web"], Some("web"),
+        (k) -> if (k == "bg") Some(2) else if (k == "web") Some(1) else None,
+        (_, _) -> true,
+        (k) -> k == "web",
+        eqStr
+    );
+    assertTrue("fg window switches to ws 1 and reports followedNew",
+        rFg.changed && listEqualsBy(vwActiveWindows(eng), ["web"], eqStr)
+        && listLen(rFg.autoShifted) == 0
+        && listEqualsBy(rFg.followedNew, ["web"], eqStr)
+        && optEqBy(vwActiveFocused(eng, eqStr), Some("web"), eqStr))?;
+
+    // 2. ManagerCore single-monitor: runtime new window matching app_workspaces rule
+    let d = defaultConfig();
+    let cfg = Configuration {
+        modifiers: d.modifiers, workspaceMode: "virtual", workspaceCount: 4,
+        masterRatio: 0.5, ratioStep: d.ratioStep, masterCount: 1,
+        outerGap: 0.0, innerGap: 0.0, ignoreApps: d.ignoreApps,
+        appWorkspaces: [("com.apple.Safari", WsIndex(2)), ("com.tinyspeck.slackmacgap", WsIndex(3))],
+        floatWindows: d.floatWindows, statusFormat: d.statusFormat,
+        statusTemplate: d.statusTemplate, statusShowIcon: d.statusShowIcon,
+        workspaceCurrent: d.workspaceCurrent, workspaceOther: d.workspaceOther,
+        statusFonts: d.statusFonts, statusFontSize: d.statusFontSize, statusCommands: d.statusCommands,
+        spaceLabels: d.spaceLabels, workspaceIcons: d.workspaceIcons,
+        statusTextFile: d.statusTextFile, statusStateFile: d.statusStateFile,
+    };
+    let scr = sampleScreen();
+    let mgr = managerCoreNew(cfg, None);
+    let term1 = sampleCand(1, 101, 1001, "com.apple.Terminal", "term-1");
+    let _ = managerCoreRefreshWithFrontmostPid(mgr, false, 10.0, [scr], [term1], Nil, [101], [101], Nil, true, Some(1), Some(1001), false);
+
+    // Click link in Terminal -> opens new Safari window (rule -> ws 1 / "2") with frontmostKey = Some(2)
+    let safari1 = sampleCand(2, 102, 1002, "com.apple.Safari", "web-1");
+    let openWeb = managerCoreRefreshWithFrontmostPid(mgr, false, 11.0, [scr], [term1, safari1], Nil, [101, 102], [101, 102], Nil, true, Some(2), Some(1002), false);
+    assertTrue("new Safari switches activeWorkspace to 1", openWeb.activeWorkspace == 1)?;
+    assertTrue("new Safari is active and Terminal hidden", listEqualsBy(openWeb.activeWindowKeys, [2], eqI64))?;
+    assertTrue("new Safari is tiled on screen (not parked)",
+        optEqBy(frameForKey(openWeb.windowFrames, 2), Some(rectNew(0.0, 25.0, 1440.0, 875.0)), (a, b) -> a == b))?;
+    assertTrue("new Safari NEVER receives a park EffSetPosition",
+        !listAny(openWeb.effects, (e) -> match e {
+            EffSetPosition { key, x: _, y: _ } -> key == 2,
+            _ -> false,
+        }))?;
+    assertTrue("Terminal IS parked when switching to ws 1",
+        listAny(openWeb.effects, (e) -> match e {
+            EffSetPosition { key, x, y } -> key == 1 && abs(x - 1439.0) < 0.001 && abs(y - 899.0) < 0.001,
+            _ -> false,
+        }))?;
+    assertTrue("focus locks onto new Safari window",
+        listAny(openWeb.effects, (e) -> match e {
+            EffFocus { key, pid } -> key == 2 && pid == 1002,
+            _ -> false,
+        }))?;
+
+    // Background silent popup (Slack -> ws 2) while user stays focused on Safari (key=2): must NOT jump!
+    let slackBg = sampleCand(3, 103, 1003, "com.tinyspeck.slackmacgap", "slack-bg");
+    let bgOut = managerCoreRefreshWithFrontmostPid(mgr, false, 12.0, [scr], [term1, safari1, slackBg], Nil, [101, 102, 103], [101, 102, 103], Nil, true, Some(2), Some(1002), false);
+    assertTrue("background popup does NOT switch workspace", bgOut.activeWorkspace == 1)?;
+    assertTrue("background popup does NOT steal focus", !listAny(bgOut.effects, (e) -> match e { EffFocus { key: _, pid: _ } -> true, _ -> false }))?;
+    assertTrue("background popup is parked silently", listAny(bgOut.effects, (e) -> match e { EffSetPosition { key, x: _, y: _ } -> key == 3, _ -> false }))?;
+
+    // Background popup when frontmostKey is None and frontmostPid is another app (e.g. Spotlight): must NOT jump or relinquish!
+    let slackBg2 = sampleCand(4, 104, 1003, "com.tinyspeck.slackmacgap", "slack-bg-2");
+    let bgOut2 = managerCoreRefreshWithFrontmostPid(mgr, false, 13.0, [scr], [term1, safari1, slackBg, slackBg2], Nil, [101, 102, 103, 104], [101, 102, 103, 104], Nil, true, None, Some(9999), false);
+    assertTrue("bg popup with unrelated frontmostPid does NOT jump", bgOut2.activeWorkspace == 1)?;
+    assertTrue("bg popup with unrelated frontmostPid emits no focus/relinquish",
+        !listAny(bgOut2.effects, (e) -> match e {
+            EffFocus { key: _, pid: _ } -> true,
+            EffRelinquishFocus -> true,
+            _ -> false,
+        }))?;
+
+    // Switch back to ws 0 (Terminal), then open a new Safari window with AXFocusedWindow transiently None
+    // but frontmostPid == Some(1002) (Safari): MUST follow!
+    let _ = managerCoreSwitchWorkspace(mgr, 0, 14.0, true, Some(2), Nil);
+    let safari2 = sampleCand(5, 105, 1002, "com.apple.Safari", "web-2");
+    let raceOut = managerCoreRefreshWithFrontmostPid(mgr, false, 15.0, [scr], [term1, safari1, slackBg, slackBg2, safari2], Nil, [101, 102, 103, 104, 105], [101, 102, 103, 104, 105], Nil, true, None, Some(1002), false);
+    assertTrue("new Safari with frontmostPid fallback switches to ws 1", raceOut.activeWorkspace == 1)?;
+    assertTrue("new Safari with frontmostPid fallback focuses key 5",
+        listAny(raceOut.effects, (e) -> match e {
+            EffFocus { key, pid } -> key == 5 && pid == 1002,
+            _ -> false,
+        }))?;
+
+    // Already-running app on hidden ws 1 activated from ws 0, followed immediately by a new child window
+    // within the suppressExternalFocusUntil window -> switches to ws 1 AND focuses new child window!
+    let _ = managerCoreSwitchWorkspace(mgr, 0, 16.0, true, Some(5), Nil);
+    let actOut = managerCoreHandleAppActivated(mgr, 1002, 17.0, true, false, Some(2), Nil);
+    assertTrue("activating hidden Safari switches to ws 1", actOut.activeWorkspace == 1 && actOut.statusChanged)?;
+    assertTrue("activating hidden Safari focuses key 2",
+        listAny(actOut.effects, (e) -> match e {
+            EffFocus { key, pid } -> key == 2 && pid == 1002,
+            _ -> false,
+        }))?;
+    // Repeated activation while already on ws 1 emits no window moves/parks
+    let repeatAct = managerCoreHandleAppActivated(mgr, 1002, 18.0, true, false, Some(2), Nil);
+    assertTrue("repeated activation does not switch or park", repeatAct.activeWorkspace == 1 && listLen(repeatAct.effects) == 0)?;
+
+    // Brand-new window created right during suppressExternalFocusUntil (19.1 is 0.1s after switching to ws 0)
+    let _ = managerCoreSwitchWorkspace(mgr, 0, 19.0, true, Some(2), Nil);
+    let safari3 = sampleCand(6, 106, 1002, "com.apple.Safari", "web-3");
+    let duringGuard = managerCoreRefreshWithFrontmostPid(mgr, false, 19.1, [scr], [term1, safari1, slackBg, slackBg2, safari2, safari3], Nil, [101, 102, 103, 104, 105, 106], [101, 102, 103, 104, 105, 106], Nil, true, Some(6), Some(1002), false);
+    assertTrue("brand-new foreground window overrides switch guard and switches to ws 1", duringGuard.activeWorkspace == 1)?;
+    assertTrue("brand-new foreground window gets focus",
+        listAny(duringGuard.effects, (e) -> match e {
+            EffFocus { key, pid } -> key == 6 && pid == 1002,
+            _ -> false,
+        }))?;
+
+    // 3. Startup seed & session-state.json restore MUST NOT jump workspace
+    let tmpDir = "/tmp/talus-sdr-sess-follow-" + intToStr(i64ToInt(monotonicMs() % intToI64(1000000)));
+    mkdirAll(tmpDir)?;
+    let sessPath = tmpDir + "/session-state.json";
+    let savedSess = buildPersistedSession(
+        0,
+        Nil,
+        [[201], [202]],
+        [(0, 201), (1, 202)],
+        Nil,
+        Nil
+    );
+    savePersistedSessionToPath(savedSess, sessPath)?;
+
+    let mgrSeed = managerCoreNew(cfg, Some(sessPath));
+    let sTerm = sampleCand(201, 201, 2001, "com.apple.Terminal", "term-s");
+    let sWeb = sampleCand(202, 202, 2002, "com.apple.Safari", "web-s");
+    // Seed with BOTH windows while Safari (ws 1) happens to be frontmost: stays on restored ws 0!
+    let seedOut = managerCoreRefreshWithFrontmostPid(mgrSeed, false, 30.0, [scr], [sTerm, sWeb], Nil, [201, 202], [201, 202], Nil, true, Some(202), Some(2002), false);
+    assertTrue("session restore seed stays on restored activeWorkspace 0", seedOut.activeWorkspace == 0)?;
+    assertTrue("session restore seed keeps Terminal active", listEqualsBy(seedOut.activeWindowKeys, [201], eqI64))?;
+
+    // Delayed restore batch: seed with Terminal only, then Safari (wid=202 from session) arrives late while frontmost
+    let mgrDelay = managerCoreNew(cfg, Some(sessPath));
+    let _ = managerCoreRefreshWithFrontmostPid(mgrDelay, false, 40.0, [scr], [sTerm], Nil, [201], [201, 202], Nil, true, Some(201), Some(2001), false);
+    let delayOut = managerCoreRefreshWithFrontmostPid(mgrDelay, false, 41.0, [scr], [sTerm, sWeb], Nil, [201, 202], [201, 202], Nil, true, Some(202), Some(2002), false);
+    assertTrue("delayed session restore does NOT jump workspace", delayOut.activeWorkspace == 0)?;
+    assertTrue("delayed session restore keeps Terminal active", listEqualsBy(delayOut.activeWindowKeys, [201], eqI64))?;
+    let _ = removeFile(sessPath);
+
+    // 4. Multi-monitor: new Safari window assigned to ws 1 (already visible on scrB) shifts focus to scrB without swapping
+    let scrA = ScreenSpec {
+        id: 10,
+        fullFrame: rectNew(0.0, 0.0, 1440.0, 900.0),
+        visibleFrame: rectNew(0.0, 25.0, 1440.0, 875.0),
+    };
+    let scrB = ScreenSpec {
+        id: 20,
+        fullFrame: rectNew(1440.0, 0.0, 1920.0, 1080.0),
+        visibleFrame: rectNew(1440.0, 25.0, 1920.0, 1055.0),
+    };
+    let mgrMM = managerCoreNew(cfg, None);
+    let mTerm = CandidateWindow { key: 1, pid: 3001, bundleId: Some("com.apple.Terminal"), windowId: Some(301), title: "t", frame: rectNew(50.0, 50.0, 600.0, 400.0), isResizable: true };
+    let mNote = CandidateWindow { key: 2, pid: 3002, bundleId: Some("com.apple.TextEdit"), windowId: Some(302), title: "n", frame: rectNew(1600.0, 100.0, 600.0, 400.0), isResizable: true };
+    let _ = managerCoreRefreshWithFrontmostPid(mgrMM, false, 50.0, [scrA, scrB], [mTerm, mNote], Nil, [301, 302], [301, 302], Nil, true, Some(1), Some(3001), false);
+    // Open Safari (rule -> ws 1, currently visible on scrB!) while focused on scrA (ws 0)
+    let mWeb = CandidateWindow { key: 3, pid: 3003, bundleId: Some("com.apple.Safari"), windowId: Some(303), title: "w", frame: rectNew(100.0, 100.0, 800.0, 600.0), isResizable: true };
+    let mmOut = managerCoreRefreshWithFrontmostPid(mgrMM, false, 51.0, [scrA, scrB], [mTerm, mNote, mWeb], Nil, [301, 302, 303], [301, 302, 303], Nil, true, Some(3), Some(3003), false);
+    let mmSnap = managerCoreStatusSnapshot(mgrMM, 51.1, Some(3));
+    assertTrue("multi-monitor new window shifts active to ws 1 on scrB",
+        mmOut.activeWorkspace == 1 && optEqBy(mmSnap.focusedScreenId, Some(20), eqInt))?;
+    assertTrue("multi-monitor does NOT swap scrA/scrB workspaces",
+        listEqualsBy(mmSnap.screenWorkspaces, [(10, 0), (20, 1)], (a, b) -> { let (s1, w1) = a; let (s2, w2) = b; s1 == s2 && w1 == w2 }))?;
+    assertTrue("multi-monitor focuses new Safari window on scrB",
+        listAny(mmOut.effects, (e) -> match e {
+            EffFocus { key, pid } -> key == 3 && pid == 3003,
+            _ -> false,
+        }))?;
+    assertTrue("multi-monitor keeps all 3 windows visible and tiles Safari on scrB",
+        listLen(mmOut.activeWindowKeys) == 3
+        && match frameForKey(mmOut.windowFrames, 3) {
+            Some(r) -> r.x >= 1440.0 && r.x + r.w <= 3360.0,
+            None -> false,
+        })?;
+    Ok(())
+}
+
 def runSuite(): Result Void String = {
     testLayout()?;
     printLn("  [PASS] layout & area conservation");
@@ -779,6 +977,8 @@ def runSuite(): Result Void String = {
     printLn("  [PASS] ManagerCore state machine, focus guards & keybindings");
     testMultiMonitor()?;
     printLn("  [PASS] Multi-monitor bijection, cross-screen swap, move, focus & hotplug");
+    testNewWindowFollowFocus()?;
+    printLn("  [PASS] New window follow-focus, session restore restraint & multi-monitor rules");
     Ok(())
 }
 

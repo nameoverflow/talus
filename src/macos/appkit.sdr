@@ -4,6 +4,7 @@
 use std.option.{Option, Some, None}
 use std.list.{listRev}
 use sys.ffi.{fnPtrRaw, fnPtrTyped}
+use sys.gc
 use objc.{
     Id, NSObject, NSString,
     objcClass, objcSel, idRetain, idAdopt, idRetainOpt, idAdoptOpt,

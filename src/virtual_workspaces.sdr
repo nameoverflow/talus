@@ -22,8 +22,8 @@ pub data WorkspaceLayoutState {
     masters: Int,
 }
 
-pub instance Eq WorkspaceLayoutState {
-    def eq(a: WorkspaceLayoutState, b: WorkspaceLayoutState): Bool =
+instance Eq WorkspaceLayoutState {
+    def (==)(a: WorkspaceLayoutState, b: WorkspaceLayoutState): Bool =
         a.layoutMode == b.layoutMode && a.ratio == b.ratio && a.masters == b.masters
 }
 
@@ -37,8 +37,8 @@ pub data PersistedWindowRect {
     height: Float,
 }
 
-pub instance Eq PersistedWindowRect {
-    def eq(a: PersistedWindowRect, b: PersistedWindowRect): Bool =
+instance Eq PersistedWindowRect {
+    def (==)(a: PersistedWindowRect, b: PersistedWindowRect): Bool =
         a.x == b.x && a.y == b.y && a.width == b.width && a.height == b.height
 }
 
@@ -58,8 +58,8 @@ pub data PersistedWorkspaceSession {
     focusedScreenId: Option Int,
 }
 
-pub instance Eq PersistedWorkspaceSession {
-    def eq(a: PersistedWorkspaceSession, b: PersistedWorkspaceSession): Bool =
+instance Eq PersistedWorkspaceSession {
+    def (==)(a: PersistedWorkspaceSession, b: PersistedWorkspaceSession): Bool =
         a.activeWorkspace == b.activeWorkspace
         && listEqualsBy(a.layouts, b.layouts, (x, y) -> x == y)
         && listEqualsBy(a.workspaceWindowIds, b.workspaceWindowIds, (x, y) -> listEqualsBy(x, y, (i1, i2) -> i1 == i2))
@@ -1069,19 +1069,26 @@ pub def vwResizeCount(e: VirtualWorkspaceEngine a, requestedCount: Int, eqFn: (a
     }
 }
 
-pub def vwReconcile(
+pub data ReconcileOutcome a {
+    changed: Bool,
+    autoShifted: List a,
+    followedNew: List a,
+}
+
+pub def vwReconcileWithFollow(
     e: VirtualWorkspaceEngine a,
     discovered: List a,
     currentlyFocused: Option a,
     assignedWorkspace: a -> Option Int,
     canInsertBeforeFocus: (a, a) -> Bool,
+    shouldFollowNew: a -> Bool,
     eqFn: (a, a) -> Bool
-): (Bool, List a) = {
+): ReconcileOutcome a = {
     let beforeStacks = cellGet(e.stacks);
     let cnt = cellGet(e.count);
-    let act = cellGet(e.active);
     let uniqueDisc = listUniqueBy(discovered, eqFn);
     let autoShiftedRev: Cell (List a) = cellNew(Nil);
+    let followedRev: Cell (List a) = cellNew(Nil);
 
     // 1. Prune closed windows while picking neighbor focus
     let ws = cellNew(0);
@@ -1141,10 +1148,10 @@ pub def vwReconcile(
 
     // 2. Track currently assigned windows & update focus if currentlyFocused is on any visible workspace
     let assigned: Cell (List a) = cell vwAllWindows(e);
-    let visWorkspaces = vwVisibleWorkspaces(e);
+    let visWorkspacesCell: Cell (List Int) = cell vwVisibleWorkspaces(e);
     match currentlyFocused {
         Some(cf) -> match vwWorkspaceContaining(e, cf, eqFn) {
-            Some(cfWs) if (listContainsBy(visWorkspaces, cfWs, (x, y) -> x == y)) ->
+            Some(cfWs) if (listContainsBy(@visWorkspacesCell, cfWs, (x, y) -> x == y)) ->
                 e.focusedByWs <- wsFocusSet(@e.focusedByWs, cfWs, cf),
             _ -> (),
         },
@@ -1160,13 +1167,25 @@ pub def vwReconcile(
                     assigned <- Cons(id, @assigned);
                     let targetWs = match assignedWorkspace(id) {
                         Some(w) if (w >= 0 && w < cnt) -> w,
-                        _ -> act,
+                        _ -> @e.active,
                     };
-                    if (!listContainsBy(visWorkspaces, targetWs, (x, y) -> x == y)) {
-                        let st = vwStackAt(e, targetWs);
-                        e.stacks <- listReplaceAt(@e.stacks, targetWs, Cons(id, st));
-                        e.focusedByWs <- wsFocusSet(@e.focusedByWs, targetWs, id);
-                        autoShiftedRev <- Cons(id, @autoShiftedRev)
+                    let follow = shouldFollowNew(id);
+                    if (!listContainsBy(@visWorkspacesCell, targetWs, (x, y) -> x == y)) {
+                        if (follow) {
+                            // Switch to target workspace BEFORE routing/tiling so the new window is born
+                            // on a visible workspace and never gets parked off-screen.
+                            let _ = vwSwitchWorkspaceOnScreen(e, None, targetWs, eqFn);
+                            visWorkspacesCell <- vwVisibleWorkspaces(e);
+                            let st = vwStackAt(e, targetWs);
+                            e.stacks <- listReplaceAt(@e.stacks, targetWs, Cons(id, st));
+                            e.focusedByWs <- wsFocusSet(@e.focusedByWs, targetWs, id);
+                            followedRev <- Cons(id, @followedRev)
+                        } else {
+                            let st = vwStackAt(e, targetWs);
+                            e.stacks <- listReplaceAt(@e.stacks, targetWs, Cons(id, st));
+                            e.focusedByWs <- wsFocusSet(@e.focusedByWs, targetWs, id);
+                            autoShiftedRev <- Cons(id, @autoShiftedRev)
+                        }
                     } else {
                         let tgtStack = vwStackAt(e, targetWs);
                         let anchorFocus = vwFocusedFor(e, targetWs, eqFn);
@@ -1181,7 +1200,15 @@ pub def vwReconcile(
                         e.stacks <- listReplaceAt(@e.stacks, targetWs, nextStack);
                         let isCurFocused = match currentlyFocused { Some(cf) -> eqFn(cf, id), None -> false };
                         let hasFocus = match wsFocusGet(@e.focusedByWs, targetWs) { Some(_) -> true, None -> false };
-                        if (isCurFocused || !hasFocus) {
+                        if (follow && targetWs != @e.active) {
+                            // Target workspace is visible on another monitor: shift screen focus without swapping.
+                            match vwScreenForWorkspace(e, targetWs) {
+                                Some(sid) -> { let _ = vwFocusScreen(e, sid); () },
+                                None -> { e.active <- targetWs },
+                            };
+                            e.focusedByWs <- wsFocusSet(@e.focusedByWs, targetWs, id);
+                            followedRev <- Cons(id, @followedRev)
+                        } else if (follow || isCurFocused || !hasFocus) {
                             e.focusedByWs <- wsFocusSet(@e.focusedByWs, targetWs, id)
                         } else ()
                     }
@@ -1193,7 +1220,7 @@ pub def vwReconcile(
     };
 
     // 4. Normalize focus for every visible workspace
-    let cv = cell visWorkspaces;
+    let cv = cell @visWorkspacesCell;
     while (match @cv { Nil -> false, _ -> true }) {
         match @cv {
             Cons(vws, vr) -> {
@@ -1215,7 +1242,23 @@ pub def vwReconcile(
     };
 
     let stacksChanged = !listEqualsBy(beforeStacks, @e.stacks, (s1, s2) -> listEqualsBy(s1, s2, eqFn));
-    (stacksChanged, listRev(@autoShiftedRev))
+    ReconcileOutcome {
+        changed: stacksChanged,
+        autoShifted: listRev(@autoShiftedRev),
+        followedNew: listRev(@followedRev),
+    }
+}
+
+pub def vwReconcile(
+    e: VirtualWorkspaceEngine a,
+    discovered: List a,
+    currentlyFocused: Option a,
+    assignedWorkspace: a -> Option Int,
+    canInsertBeforeFocus: (a, a) -> Bool,
+    eqFn: (a, a) -> Bool
+): (Bool, List a) = {
+    let out = vwReconcileWithFollow(e, discovered, currentlyFocused, assignedWorkspace, canInsertBeforeFocus, (_) -> false, eqFn);
+    (out.changed, out.autoShifted)
 }
 
 def normalizeWsFocus(e: VirtualWorkspaceEngine a, ws: Int, eqFn: (a, a) -> Bool): Void = {

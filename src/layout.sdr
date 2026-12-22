@@ -11,8 +11,8 @@ pub data Rect {
     h: Float,
 }
 
-pub instance Eq Rect {
-    def eq(a: Rect, b: Rect): Bool =
+instance Eq Rect {
+    def (==)(a: Rect, b: Rect): Bool =
         a.x == b.x && a.y == b.y && a.w == b.w && a.h == b.h
 }
 

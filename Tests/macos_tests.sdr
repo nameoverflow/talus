@@ -4,8 +4,8 @@ use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
 use std.list.{listLen, listRev}
 use std.str.intToStr
-use std.sync.{Chan, chanUnbounded, chanRecv, chanTryRecv, mvarPut}
-use std.task.{sleepMs}
+use std.conc.{Chan, chanUnbounded, chanRecv, chanTryRecv, mvarPut}
+use sys.time.{sleepMs}
 use sys.ffi.{withStack, withForeign, writeI64Le, writeF64Le, readF64Le}
 use sys.io.eprintLn
 use sys.proc.exit

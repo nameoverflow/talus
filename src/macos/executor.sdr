@@ -9,13 +9,13 @@
 
 use std.option.{Option, Some, None}
 use std.list.{listLen, listRev, listFilter, listAny, listAppend}
-use std.sync.{
+use std.conc.{
     AtomicInt, atomicNew, atomicAdd,
     MVar, mvarNew, mvarTake, mvarPut,
-    Chan, chanUnbounded, chanSend, chanTryRecv
+    Chan, chanUnbounded, chanSend, chanTryRecv,
+    Actor, actorSpawn, actorSend, actorCall, actorAsk, actorStop,
+    Task
 }
-use std.actor.{Actor, actorSpawn, actorSend, actorCall, actorAsk, actorStop}
-use std.task.{Task}
 use sys.ffi.{fnPtrRaw, fnPtrTyped}
 use util.{eqInt, eqI64, listContainsBy, listFindBy}
 use layout.{Rect, rectNew}

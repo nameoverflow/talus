@@ -33,7 +33,7 @@ use virtual_workspaces.{
     vwSetActiveLayout, vwActiveWindows, vwVisibleWindows, vwInactiveWindows, vwAllWindows,
     vwFocusedFor, vwActiveFocused, vwWorkspaceContaining, vwWindowCount,
     vwRestoreLayoutsAndActive, vwSeedFromCurrentDesktop, vwUpdateDefaults,
-    vwResizeCount, vwSyncScreens, vwFocusScreen, vwReconcile,
+    vwResizeCount, vwSyncScreens, vwFocusScreen, vwReconcile, vwReconcileWithFollow,
     vwSwitchWorkspaceOnScreen, vwSwitchTo, vwMoveWindow,
     vwHandleExternalFocusMulti, vwHandleExternalFocus,
     vwSetFocusFor, vwSetActiveFocus, vwReplaceStack, vwReplaceActiveStack
@@ -1250,7 +1250,7 @@ def activeTrackedFromEngine(core: ManagerCore): List TrackedWindow = {
     listRev(@rev)
 }
 
-pub def managerCoreRefresh(
+pub def managerCoreRefreshWithFrontmostPid(
     core: ManagerCore,
     force: Bool,
     now: Float,
@@ -1262,6 +1262,7 @@ pub def managerCoreRefresh(
     deadHistoryKeys: List Int64,
     eligibleVisibleWindowExists: Bool,
     frontmostKey: Option Int64,
+    frontmostPid: Option Int,
     traceEvents: Bool
 ): ManagerActionOutput =
     if (@core.paused || listLen(screens) == 0) {
@@ -1479,8 +1480,9 @@ pub def managerCoreRefresh(
             if (managerCoreIsVirtual(core)) {
                 if (focusedScreenDisconnected) core.suppressExternalFocusUntil <- now + 0.45 else ();
                 let effFront = if (focusedScreenDisconnected || now < @core.suppressExternalFocusUntil) None else frontmostKey;
+                let wasSeeded = @core.virtualSeeded;
                 let foundKeys = listMap(found, (w: TrackedWindow) -> w.key);
-                if (!@core.virtualSeeded && (listLen(found) > 0 || !eligibleVisibleWindowExists)) {
+                if (!wasSeeded && (listLen(found) > 0 || !eligibleVisibleWindowExists)) {
                     let orderedSeed = orderUsingHistory(foundKeys, @core.history, eqI64);
                     let lastWsMap = @core.lastWorkspaceByWid;
                     let appWsMap = @core.appWorkspaces;
@@ -1535,8 +1537,10 @@ pub def managerCoreRefresh(
                     core.persistedFocusedByWs <- Nil;
                     core.virtualSeeded <- true
                 } else ();
+                let justSeeded = !wasSeeded && @core.virtualSeeded;
 
-                let switchedExt = match effFront {
+                // Keep startup/session-restore seed restrained: do not jump away from the seeded/restored workspace.
+                let switchedExt = if (justSeeded) false else match effFront {
                     Some(fk) -> match vwHandleExternalFocusMulti(core.virtualEngine, fk, eqI64) {
                         ExtFocusBroughtHidden { screenId: _, workspace: _ } -> true,
                         _ -> false,
@@ -1580,7 +1584,8 @@ pub def managerCoreRefresh(
                 };
                 let visibleWsByPid = @visibleWsByPidRev;
 
-                let (stacksChanged, autoShifted) = vwReconcile(
+                let supUntil = @core.suppressExternalFocusUntil;
+                let recOut = vwReconcileWithFollow(
                     core.virtualEngine,
                     foundKeys,
                     effFront,
@@ -1621,10 +1626,45 @@ pub def managerCoreRefresh(
                         (Some(w1), Some(w2)) -> w1.screenId == w2.screenId,
                         _ -> false,
                     },
+                    (key) ->
+                        if (justSeeded || focusedScreenDisconnected) false
+                        else match mapGetI64(finalMap, key) {
+                            None -> false,
+                            Some(win) -> {
+                                // Windows restored from session-state.json (or previously known windowIds)
+                                // stay in their restored workspace without jumping focus.
+                                let isRestored = match win.windowId {
+                                    Some(wid) -> match mapGetInt(lastWsMap, wid) { Some(_) -> true, None -> false },
+                                    None -> false,
+                                };
+                                if (isRestored) false
+                                else match frontmostKey {
+                                    // A genuinely new window that is currently focused cannot be a stale echo.
+                                    Some(fk) -> fk == key,
+                                    // When AXFocusedWindow hasn't settled yet on a newly created window,
+                                    // follow only if its owning app is frontmost and no switch guard is active.
+                                    None ->
+                                        if (now < supUntil) false
+                                        else match frontmostPid {
+                                            Some(fp) -> fp == win.pid,
+                                            None -> false,
+                                        },
+                                }
+                            },
+                        },
                     eqI64
                 );
+                let stacksChanged = recOut.changed;
+                let autoShifted = recOut.autoShifted;
+                let followedNew = recOut.followedNew;
 
-                if (listLen(autoShifted) > 0) core.suppressExternalFocusUntil <- now + 0.65 else ();
+                let frontWasShifted = match frontmostKey {
+                    None -> false,
+                    Some(fk) -> setHasI64(autoShifted, fk),
+                };
+                if (listLen(followedNew) == 0 && listLen(autoShifted) > 0 && frontWasShifted) {
+                    core.suppressExternalFocusUntil <- now + 0.65
+                } else ();
 
                 let nextActiveWins = activeTrackedFromEngine(core);
                 let prevWins = @core.windows;
@@ -1664,10 +1704,12 @@ pub def managerCoreRefresh(
                         + " screens=" + intToStr(listLen(screens))
                         + " active=" + intToStr(listLen(nextActiveWins))
                         + " total=" + intToStr(listLen(found))
+                        + " followed=" + intToStr(listLen(followedNew))
                         + " changed=" + (if (stacksChanged || activeChanged || screensGeomChanged || screensMappingChanged) "true" else "false"))
                 } else None;
 
-                if (stacksChanged || activeChanged || switchedExt || screensGeomChanged || screensMappingChanged || force) {
+                let needsLayout = stacksChanged || activeChanged || switchedExt || screensGeomChanged || screensMappingChanged || listLen(followedNew) > 0 || force;
+                if (needsLayout) {
                     managerCoreTile(core, now, frontmostKey, effRev)
                 } else ();
 
@@ -1679,23 +1721,29 @@ pub def managerCoreRefresh(
                         },
                         None -> if (listLen(vwActiveWindows(core.virtualEngine)) == 0) emitRelinquishFocus(core, effRev) else (),
                     }
-                } else if (listLen(autoShifted) > 0) {
-                    let frontWasShifted = match frontmostKey {
-                        None -> true,
-                        Some(fk) -> setHasI64(autoShifted, fk),
+                } else if (listLen(followedNew) > 0) {
+                    let focusKeyOpt = match frontmostKey {
+                        Some(fk) if (setHasI64(followedNew, fk)) -> Some(fk),
+                        _ -> vwActiveFocused(core.virtualEngine, eqI64),
                     };
-                    if (frontWasShifted) {
-                        match vwActiveFocused(core.virtualEngine, eqI64) {
-                            Some(af) -> match mapGetI64(@core.windowByKey, af) {
-                                Some(win) -> emitFocus(core, win, now, effRev),
-                                None -> (),
-                            },
-                            None -> if (listLen(vwActiveWindows(core.virtualEngine)) == 0) emitRelinquishFocus(core, effRev) else (),
-                        }
-                    } else ()
+                    match focusKeyOpt {
+                        Some(fk) -> match mapGetI64(@core.windowByKey, fk) {
+                            Some(win) -> emitFocus(core, win, now, effRev),
+                            None -> (),
+                        },
+                        None -> (),
+                    }
+                } else if (listLen(autoShifted) > 0 && frontWasShifted) {
+                    match vwActiveFocused(core.virtualEngine, eqI64) {
+                        Some(af) -> match mapGetI64(@core.windowByKey, af) {
+                            Some(win) -> emitFocus(core, win, now, effRev),
+                            None -> (),
+                        },
+                        None -> if (listLen(vwActiveWindows(core.virtualEngine)) == 0) emitRelinquishFocus(core, effRev) else (),
+                    }
                 } else ();
 
-                if (@core.virtualSeeded && (stacksChanged || activeChanged || switchedExt || screensGeomChanged || screensMappingChanged || force)) {
+                if (@core.virtualSeeded && needsLayout) {
                     managerCoreRecordSessionState(core)
                 } else ();
 
@@ -1774,6 +1822,26 @@ pub def managerCoreRefresh(
             }
         }
     }
+
+pub def managerCoreRefresh(
+    core: ManagerCore,
+    force: Bool,
+    now: Float,
+    screens: List ScreenSpec,
+    candidates: List CandidateWindow,
+    busyPids: List Int,
+    visibleWindowIds: List Int,
+    allExistingCgWindowIds: List Int,
+    deadHistoryKeys: List Int64,
+    eligibleVisibleWindowExists: Bool,
+    frontmostKey: Option Int64,
+    traceEvents: Bool
+): ManagerActionOutput =
+    managerCoreRefreshWithFrontmostPid(
+        core, force, now, screens, candidates, busyPids, visibleWindowIds,
+        allExistingCgWindowIds, deadHistoryKeys, eligibleVisibleWindowExists,
+        frontmostKey, None, traceEvents
+    )
 
 pub def managerCoreHandleAxFocus(
     core: ManagerCore,

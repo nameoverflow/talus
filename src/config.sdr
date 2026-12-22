@@ -29,8 +29,8 @@ pub data ConfigResolution {
     migratedFromJson: Bool,
 }
 
-pub instance Eq ConfigResolution {
-    def eq(a: ConfigResolution, b: ConfigResolution): Bool =
+instance Eq ConfigResolution {
+    def (==)(a: ConfigResolution, b: ConfigResolution): Bool =
         a.loadPath == b.loadPath && a.savePath == b.savePath && a.migratedFromJson == b.migratedFromJson
 }
 
@@ -39,8 +39,8 @@ pub data WorkspaceTarget {
     WsLabel(String),
 }
 
-pub instance Eq WorkspaceTarget {
-    def eq(a: WorkspaceTarget, b: WorkspaceTarget): Bool = match (a, b) {
+instance Eq WorkspaceTarget {
+    def (==)(a: WorkspaceTarget, b: WorkspaceTarget): Bool = match (a, b) {
         (WsIndex(x), WsIndex(y)) -> x == y,
         (WsLabel(x), WsLabel(y)) -> x == y,
         _ -> false,
@@ -71,8 +71,8 @@ pub data FloatWindowRule {
     exceptTitles: Option (List String),
 }
 
-pub instance Eq FloatWindowRule {
-    def eq(a: FloatWindowRule, b: FloatWindowRule): Bool =
+instance Eq FloatWindowRule {
+    def (==)(a: FloatWindowRule, b: FloatWindowRule): Bool =
         a.app == b.app
         && optEqBy(a.titles, b.titles, (x, y) -> listEqualsBy(x, y, (s1, s2) -> s1 == s2))
         && optEqBy(a.exceptTitles, b.exceptTitles, (x, y) -> listEqualsBy(x, y, (s1, s2) -> s1 == s2))
@@ -187,8 +187,8 @@ pub data StatusCommand {
     onChange: Option Bool,
 }
 
-pub instance Eq StatusCommand {
-    def eq(a: StatusCommand, b: StatusCommand): Bool =
+instance Eq StatusCommand {
+    def (==)(a: StatusCommand, b: StatusCommand): Bool =
         a.name == b.name
         && a.executable == b.executable
         && optEqBy(a.arguments, b.arguments, (x, y) -> listEqualsBy(x, y, (s1, s2) -> s1 == s2))
@@ -266,8 +266,8 @@ pub data Configuration {
     statusStateFile: Option String,
 }
 
-pub instance Eq Configuration {
-    def eq(a: Configuration, b: Configuration): Bool =
+instance Eq Configuration {
+    def (==)(a: Configuration, b: Configuration): Bool =
         listEqualsBy(a.modifiers, b.modifiers, (x, y) -> x == y)
         && a.workspaceMode == b.workspaceMode
         && a.workspaceCount == b.workspaceCount

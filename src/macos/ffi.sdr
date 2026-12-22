@@ -417,7 +417,7 @@ pub extern "objc_msgSend" def msgSendBool1PtrOut(obj: Ptr, sel: Ptr, outErr: Sco
 pub extern "objc_msgSend" def msgSend1I64_1Ptr(obj: Ptr, sel: Ptr, n: Int64, p: Ptr): Ptr
 pub extern "objc_msgSend" def msgSend1Ptr1Ptr1Ptr1Ptr(obj: Ptr, sel: Ptr, a: Ptr, b: Ptr, c: Ptr, d: Ptr): Ptr
 pub extern "objc_msgSend" def msgSend1Float1Ptr1Ptr1Ptr1Bool(obj: Ptr, sel: Ptr, iv: Float, tgt: Ptr, selArg: Ptr, info: Ptr, rep: Bool): Ptr
-pub extern "objc_msgSend" def msgSend1Rect1I641I641Bool(obj: Ptr, sel: Ptr, r: CGRect, style: Int64, backing: Int64, defer: Bool): Ptr
+pub extern "objc_msgSend" def msgSend1Rect1I641I641Bool(obj: Ptr, sel: Ptr, r: CGRect, style: Int64, backing: Int64, deferFlag: Bool): Ptr
 pub extern "objc_msgSend" def msgSend1Rect1I641Ptr1Ptr(obj: Ptr, sel: Ptr, r: CGRect, opts: Int64, owner: Ptr, userInfo: Ptr): Ptr
 pub extern "objc_msgSend" def msgSend1Rect1I641Ptr1OptPtr(obj: Ptr, sel: Ptr, r: CGRect, opts: Int64, owner: Ptr, userInfo: Option Ptr): Ptr
 pub extern "objc_msgSend" def msgSend1Ptr1I641Ptr(obj: Ptr, sel: Ptr, a: Ptr, b: Int64, c: Ptr): Ptr

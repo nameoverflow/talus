@@ -3,13 +3,13 @@
 
 use std.option.{Option, Some, None}
 use std.result.{Ok, Err}
-use std.sync.{
+use std.conc.{
     Chan, chanUnbounded, chanSend, chanRecv, chanTryRecv, chanClose,
-    AtomicInt, atomicNew, atomicLoad, atomicStore
+    AtomicInt, atomicNew, atomicLoad, atomicStore,
+    Task, spawn, await
 }
-use std.task.{Task, spawn, await, sleepMs}
 use sys.io.{eprintLn}
-use sys.time.{monotonicMs}
+use sys.time.{monotonicMs, sleepMs}
 use virtual_workspaces.{PersistedWorkspaceSession, savePersistedSessionToPath}
 
 data WriterMsg {

@@ -5,13 +5,13 @@ use std.option.{Option, Some, None}
 use std.result.{Ok, Err}
 use std.list.{listFilter}
 use std.buf.{bufNew, bufPushPtr, bufToString}
-use std.sync.{
+use std.conc.{
     MVar, mvarNew, mvarTake, mvarPut, mvarRead,
     AtomicInt, atomicNew, atomicLoad, atomicStore,
-    Chan, chanSend
+    Chan, chanSend,
+    spawn as spawnTask
 }
-use std.task.{spawn as spawnTask, sleepMs}
-use sys.time.{monotonicMs}
+use sys.time.{monotonicMs, sleepMs}
 use sys.proc.{
     Stdio, Inherit, Null, Piped,
     Signal, SigTerm, SigKill,
