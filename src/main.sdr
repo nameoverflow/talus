@@ -53,6 +53,7 @@ use manager.{
     managerCoreCancelFocusDelivery, managerCoreSetPaused,
     managerCoreApplyConfig, managerCoreRecordSessionState,
     managerCoreRestoreAllParked, managerCoreStatusSnapshot,
+    managerCoreShouldRaiseDuringSwitch,
     workspaceDigitKeyCodes,
     kvkAnsiH, kvkAnsiL, kvkAnsiJ, kvkAnsiK, kvkAnsiComma, kvkAnsiPeriod,
     kvkAnsiLeftBracket, kvkAnsiRightBracket,
@@ -97,7 +98,7 @@ use macos.executor.{
     executorRetainApplications, executorFinishSynchronously,
     executorHasPendingGeometry, executorHasPendingFocus, executorIsPending,
     executorHasDeferredParks,
-    executorFocusKey, executorFocusPid, executorRaiseWindow, executorRequestFocus,
+    executorFocusKey, executorFocusPid, executorRaiseWindowsThenFocus, executorRequestFocus,
     executorFocusedKeyForPid, executorLiveFrameForWindow,
     executorSubmittedCount, executorAppliedCount
 }
@@ -464,17 +465,18 @@ def managerApplyOutput(m: Manager, out: ManagerActionOutput): Void = {
                             if (!cellGet(m.paused) && managerCanDiscover()) {
                                 match mapI64Get(cellGet(m.pidByKey), fk) {
                                     Some(_) -> {
-                                        // During a two-phase workspace switch, raise non-focused incoming
-                                        // windows first so the full incoming workspace covers the outgoing
-                                        // workspace cleanly before Phase 2 parks outgoing windows behind it.
+                                        // During a two-phase workspace switch, raise non-occluded non-focused
+                                        // incoming windows BEFORE requesting focus on `fk`, so the incoming
+                                        // workspace covers the outgoing one without racing `fk`'s Z-order.
+                                        let raiseTargetsRev: Cell (List (Int, Int64)) = cellNew(Nil);
                                         if (executorHasDeferredParks(m.executor)) {
                                             let ca = cellNew(cellGet(m.activeWindowKeys));
                                             while (match cellGet(ca) { Nil -> false, _ -> true }) {
                                                 match cellGet(ca) {
                                                     Cons(ak, ra) -> {
-                                                        if (ak != fk) {
+                                                        if (ak != fk && managerCoreShouldRaiseDuringSwitch(m.core, ak, fk)) {
                                                             match mapI64Get(cellGet(m.pidByKey), ak) {
-                                                                Some(apid) -> executorRaiseWindow(m.executor, apid, ak),
+                                                                Some(apid) -> cellSet(raiseTargetsRev, Cons((apid, ak), cellGet(raiseTargetsRev))),
                                                                 None -> (),
                                                             }
                                                         } else ();
@@ -485,7 +487,7 @@ def managerApplyOutput(m: Manager, out: ManagerActionOutput): Void = {
                                             }
                                         } else ();
                                         let _ = managerCoreBeginFocusDelivery(m.core, nowSec(), Some(fk));
-                                        executorRequestFocus(m.executor, fp, fk, legacyFocus);
+                                        executorRaiseWindowsThenFocus(m.executor, listRev(cellGet(raiseTargetsRev)), fp, fk, legacyFocus);
                                         cellSet(m.focusJustDelivered, true)
                                     },
                                     None -> (),
@@ -855,7 +857,7 @@ def managerHandleDiscoveryBatch(m: Manager, msg: DiscoveryBatchMsg): Void = {
                 match cellGet(m.onStaleTCC) { Some(cb) -> cb(), None -> () }
             } else ();
 
-            let (frontPidOpt, frontmost) = managerCurrentFrontmostState(m, true, true);
+            let (frontPidOpt, frontmost) = managerCurrentFrontmostState(m, false, !executorHasPendingFocus(m.executor));
             let candidates = listMap(cellGet(m.candidatesByKey), (p: (Int64, CandidateWindow)) -> { let (_, c) = p; c });
             let traceEv = match getEnv("TALUS_TRACE_EVENTS") { Some(v) -> v == "1", None -> false };
             let out = managerCoreRefreshWithFrontmostPid(

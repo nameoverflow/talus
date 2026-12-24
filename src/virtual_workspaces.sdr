@@ -1208,7 +1208,12 @@ pub def vwReconcileWithFollow(
                             };
                             e.focusedByWs <- wsFocusSet(@e.focusedByWs, targetWs, id);
                             followedRev <- Cons(id, @followedRev)
-                        } else if (follow || isCurFocused || !hasFocus) {
+                        } else if (follow) {
+                            // Target workspace is already active: still report as followed so tile/focus
+                            // locks onto the new window instead of letting a stale programmaticFocusKey win.
+                            e.focusedByWs <- wsFocusSet(@e.focusedByWs, targetWs, id);
+                            followedRev <- Cons(id, @followedRev)
+                        } else if (isCurFocused || !hasFocus) {
                             e.focusedByWs <- wsFocusSet(@e.focusedByWs, targetWs, id)
                         } else ()
                     }

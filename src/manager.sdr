@@ -1585,42 +1585,43 @@ pub def managerCoreRefreshWithFrontmostPid(
                 let visibleWsByPid = @visibleWsByPidRev;
 
                 let supUntil = @core.suppressExternalFocusUntil;
+                let resolveNewWindowWs = (win: TrackedWindow, key: Int64) -> {
+                    let fromPrev = match win.windowId {
+                        Some(wid) -> mapGetInt(lastWsMap, wid),
+                        None -> None,
+                    };
+                    match fromPrev {
+                        Some(pw) -> Some(pw),
+                        None -> {
+                            let floatHostWs =
+                                if (setHasI64(floatingSet, key)) mapGetInt(visibleWsByPid, win.pid)
+                                else None;
+                            match floatHostWs {
+                                Some(fws) -> Some(fws),
+                                None -> {
+                                    let fromApp = match win.bundleId {
+                                        Some(b) -> match lookupAppWorkspace(appWsMap, b) {
+                                            Some(tgt) -> resolveWorkspaceTarget(tgt, wsCount, labels),
+                                            None -> None,
+                                        },
+                                        None -> None,
+                                    };
+                                    match fromApp {
+                                        Some(aws) -> Some(aws),
+                                        None -> vwWorkspaceForScreen(core.virtualEngine, win.screenId),
+                                    }
+                                },
+                            }
+                        },
+                    }
+                };
                 let recOut = vwReconcileWithFollow(
                     core.virtualEngine,
                     foundKeys,
                     effFront,
                     (key) -> match mapGetI64(finalMap, key) {
                         None -> None,
-                        Some(win) -> {
-                            let fromPrev = match win.windowId {
-                                Some(wid) -> mapGetInt(lastWsMap, wid),
-                                None -> None,
-                            };
-                            match fromPrev {
-                                Some(pw) -> Some(pw),
-                                None -> {
-                                    let floatHostWs =
-                                        if (setHasI64(floatingSet, key)) mapGetInt(visibleWsByPid, win.pid)
-                                        else None;
-                                    match floatHostWs {
-                                        Some(fws) -> Some(fws),
-                                        None -> {
-                                            let fromApp = match win.bundleId {
-                                                Some(b) -> match lookupAppWorkspace(appWsMap, b) {
-                                                    Some(tgt) -> resolveWorkspaceTarget(tgt, wsCount, labels),
-                                                    None -> None,
-                                                },
-                                                None -> None,
-                                            };
-                                            match fromApp {
-                                                Some(aws) -> Some(aws),
-                                                None -> vwWorkspaceForScreen(core.virtualEngine, win.screenId),
-                                            }
-                                        },
-                                    }
-                                },
-                            }
-                        },
+                        Some(win) -> resolveNewWindowWs(win, key),
                     },
                     (newKey, anchorKey) -> match (mapGetI64(finalMap, newKey), mapGetI64(finalMap, anchorKey)) {
                         (Some(w1), Some(w2)) -> w1.screenId == w2.screenId,
@@ -1642,13 +1643,18 @@ pub def managerCoreRefreshWithFrontmostPid(
                                     // A genuinely new window that is currently focused cannot be a stale echo.
                                     Some(fk) -> fk == key,
                                     // When AXFocusedWindow hasn't settled yet on a newly created window,
-                                    // follow only if its owning app is frontmost and no switch guard is active.
-                                    None ->
-                                        if (now < supUntil) false
-                                        else match frontmostPid {
-                                            Some(fp) -> fp == win.pid,
-                                            None -> false,
-                                        },
+                                    // follow if its owning app is frontmost and either no switch guard is
+                                    // active or the window belongs to the already-active workspace.
+                                    None -> match frontmostPid {
+                                        Some(fp) if (fp == win.pid) ->
+                                            if (now < supUntil) {
+                                                match resolveNewWindowWs(win, key) {
+                                                    Some(tw) -> tw == vwActive(core.virtualEngine),
+                                                    None -> true,
+                                                }
+                                            } else true,
+                                        _ -> false,
+                                    },
                                 }
                             },
                         },
@@ -1708,9 +1714,26 @@ pub def managerCoreRefreshWithFrontmostPid(
                         + " changed=" + (if (stacksChanged || activeChanged || screensGeomChanged || screensMappingChanged) "true" else "false"))
                 } else None;
 
+                let followFocusKeyOpt = if (listLen(followedNew) > 0) {
+                    match frontmostKey {
+                        Some(fk) if (setHasI64(followedNew, fk)) -> Some(fk),
+                        _ -> vwActiveFocused(core.virtualEngine, eqI64),
+                    }
+                } else None;
+                let tileFrontmost = match followFocusKeyOpt {
+                    Some(fk) -> {
+                        // A brand-new foreground window supersedes any earlier programmaticFocusKey
+                        // so Full layout tiling cannot clobber focus back to the previous top window.
+                        core.programmaticFocusKey <- None;
+                        core.programmaticFocusUntil <- 0.0;
+                        Some(fk)
+                    },
+                    None -> frontmostKey,
+                };
+
                 let needsLayout = stacksChanged || activeChanged || switchedExt || screensGeomChanged || screensMappingChanged || listLen(followedNew) > 0 || force;
                 if (needsLayout) {
-                    managerCoreTile(core, now, frontmostKey, effRev)
+                    managerCoreTile(core, now, tileFrontmost, effRev)
                 } else ();
 
                 if (focusedScreenDisconnected) {
@@ -1721,27 +1744,29 @@ pub def managerCoreRefreshWithFrontmostPid(
                         },
                         None -> if (listLen(vwActiveWindows(core.virtualEngine)) == 0) emitRelinquishFocus(core, effRev) else (),
                     }
-                } else if (listLen(followedNew) > 0) {
-                    let focusKeyOpt = match frontmostKey {
-                        Some(fk) if (setHasI64(followedNew, fk)) -> Some(fk),
-                        _ -> vwActiveFocused(core.virtualEngine, eqI64),
-                    };
-                    match focusKeyOpt {
-                        Some(fk) -> match mapGetI64(@core.windowByKey, fk) {
-                            Some(win) -> emitFocus(core, win, now, effRev),
-                            None -> (),
-                        },
-                        None -> (),
-                    }
-                } else if (listLen(autoShifted) > 0 && frontWasShifted) {
-                    match vwActiveFocused(core.virtualEngine, eqI64) {
-                        Some(af) -> match mapGetI64(@core.windowByKey, af) {
-                            Some(win) -> emitFocus(core, win, now, effRev),
-                            None -> (),
-                        },
-                        None -> if (listLen(vwActiveWindows(core.virtualEngine)) == 0) emitRelinquishFocus(core, effRev) else (),
-                    }
-                } else ();
+                } else match followFocusKeyOpt {
+                    Some(fk) -> {
+                        let alreadyEmitted = listAny(@effRev, (e) -> match e {
+                            EffFocus { key, pid: _ } -> key == fk,
+                            _ -> false,
+                        });
+                        if (!alreadyEmitted) {
+                            match mapGetI64(@core.windowByKey, fk) {
+                                Some(win) -> emitFocus(core, win, now, effRev),
+                                None -> (),
+                            }
+                        } else ()
+                    },
+                    None -> if (listLen(autoShifted) > 0 && frontWasShifted) {
+                        match vwActiveFocused(core.virtualEngine, eqI64) {
+                            Some(af) -> match mapGetI64(@core.windowByKey, af) {
+                                Some(win) -> emitFocus(core, win, now, effRev),
+                                None -> (),
+                            },
+                            None -> if (listLen(vwActiveWindows(core.virtualEngine)) == 0) emitRelinquishFocus(core, effRev) else (),
+                        }
+                    } else (),
+                };
 
                 if (@core.virtualSeeded && needsLayout) {
                     managerCoreRecordSessionState(core)
@@ -1815,6 +1840,14 @@ pub def managerCoreRefreshWithFrontmostPid(
                     Some("refresh " + floatToStr(now) + " windows=" + intToStr(listLen(ordered)) + " changed=" + (if (changed) "true" else "false"))
                 } else None;
                 core.windows <- ordered;
+                let hasNewFrontmost = match frontmostKey {
+                    Some(fk) -> !setHasI64(hist, fk) && (match mapGetI64(finalMap, fk) { Some(_) -> true, None -> false }),
+                    None -> false,
+                };
+                if (hasNewFrontmost) {
+                    core.programmaticFocusKey <- None;
+                    core.programmaticFocusUntil <- 0.0
+                } else ();
                 managerCoreRememberFocus(core, now, frontmostKey);
                 updateHistory(core, None, deadHistoryKeys);
                 if (changed || force) managerCoreTile(core, now, frontmostKey, effRev) else ();
@@ -1921,7 +1954,16 @@ pub def managerCoreHandleAppActivated(
                 );
                 let visSet = vwVisibleWindows(core.virtualEngine);
                 if (!listAny(appKeys, (k) -> setHasI64(visSet, k))) {
-                    match appKeys { Cons(h, _) -> Some(h), Nil -> None }
+                    let focusedAppKey = listFindBy(appKeys, (k) ->
+                        match vwWorkspaceContaining(core.virtualEngine, k, eqI64) {
+                            Some(ws) -> optEqBy(vwFocusedFor(core.virtualEngine, ws, eqI64), Some(k), eqI64),
+                            None -> false,
+                        }
+                    );
+                    match focusedAppKey {
+                        Some(fk) -> Some(fk),
+                        None -> match appKeys { Cons(h, _) -> Some(h), Nil -> None },
+                    }
                 } else None
             },
         };
@@ -2557,6 +2599,24 @@ pub def managerCoreApplyConfig(
     };
     makeOutput(core, listRev(cellGet(effRev)), true, None, None)
 }
+
+pub def managerCoreShouldRaiseDuringSwitch(core: ManagerCore, key: Int64, focusedKey: Int64): Bool =
+    if (key == focusedKey) false
+    else match (mapGetI64(@core.windowByKey, key), mapGetI64(@core.windowByKey, focusedKey)) {
+        (Some(w), Some(fw)) -> {
+            let mode = if (managerCoreIsVirtual(core)) {
+                match vwWorkspaceForScreen(core.virtualEngine, w.screenId) {
+                    Some(ws) -> (vwLayoutAt(core.virtualEngine, ws)).layoutMode,
+                    None -> (vwActiveLayout(core.virtualEngine)).layoutMode,
+                }
+            } else @core.nativeLayoutMode;
+            // In Full (monocle) mode, non-focused tiled windows on the focused window's
+            // screen are completely occluded behind the focused window; raising them
+            // only creates a cross-PID z-order race that can leave an older window on top.
+            !(mode == 2 && w.screenId == fw.screenId && !managerCoreIsFloating(core, w))
+        },
+        _ -> true,
+    }
 
 pub def managerCoreVirtualSpaceEntries(core: ManagerCore): List SpaceEntry = {
     let cnt = vwCount(core.virtualEngine);

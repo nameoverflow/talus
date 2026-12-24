@@ -2,7 +2,7 @@
 
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
-use std.list.{listLen, listAny, listMap}
+use std.list.{listLen, listAny, listMap, listRev}
 use std.str.{intToStr, strJoin}
 use std.math.{abs}
 use std.conc.{AtomicInt, atomicNew, atomicLoad, atomicAdd, Chan, chanUnbounded, chanTryRecv}
@@ -38,7 +38,7 @@ use virtual_workspaces.{
     vwNew, vwSeedFromCurrentDesktop, vwActiveWindows, vwVisibleWindows, vwInactiveWindows,
     vwActiveFocused, vwScreenWorkspaces, vwFocusedScreen, vwWorkspaceForScreen, vwSyncScreens,
     vwSwitchWorkspaceOnScreen, vwResizeCount,
-    vwMoveWindow, vwWindowCount, vwSwitchTo, vwReconcile, vwReconcileWithFollow
+    vwMoveWindow, vwWindowCount, vwSwitchTo, vwReconcile, vwReconcileWithFollow, vwSetFocusFor, vwActive
 }
 use session_writer.{
     sessionWriterNew, sessionWriterSubmit, sessionWriterFlush, sessionWriterFailed, sessionWriterStop
@@ -59,7 +59,8 @@ use manager.{
     managerCoreMoveWindowToWorkspaceWithPointer, managerCoreHandleKeyWithPointer,
     managerCoreBeginFocusDelivery, managerCoreCancelFocusDelivery,
     managerCoreHandleAxFocus, managerCoreHandleAppActivated, managerCoreSetLayoutMode,
-    managerCoreApplyConfig, managerCoreTile, managerCoreHandleKey, managerCoreStatusSnapshot
+    managerCoreApplyConfig, managerCoreTile, managerCoreHandleKey, managerCoreStatusSnapshot,
+    managerCoreShouldRaiseDuringSwitch
 }
 
 def assertTrue(label: String, ok: Bool): Result Void String =
@@ -960,6 +961,164 @@ def testNewWindowFollowFocus(): Result Void String = {
     Ok(())
 }
 
+def focusKeysOf(effects: List WindowEffect): List Int64 = {
+    let rev: Cell (List Int64) = cell Nil;
+    let ce = cell effects;
+    while (match @ce { Nil -> false, _ -> true }) {
+        match @ce {
+            Cons(EffFocus { key, pid: _ }, r) -> { rev <- Cons(key, @rev); ce <- r },
+            Cons(_, r) -> ce <- r,
+            Nil -> (),
+        }
+    };
+    listRev(@rev)
+}
+
+def testFullscreenNewWindowFocus(): Result Void String = {
+    // 1. vwReconcileWithFollow reports same-workspace foreground new windows in followedNew
+    let eng = vwNew(3, 0.5, 1);
+    vwSeedFromCurrentDesktop(eng, ["old"], Some("old"), (_) -> None, (_) -> None, (_, _) -> None, eqStr);
+    let rSame = vwReconcileWithFollow(
+        eng, ["old", "new"], Some("new"),
+        (_) -> Some(0),
+        (_, _) -> true,
+        (k) -> k == "new",
+        eqStr
+    );
+    assertTrue("same-workspace fg new window is reported in followedNew and focused",
+        rSame.changed
+        && listEqualsBy(rSame.followedNew, ["new"], eqStr)
+        && optEqBy(vwActiveFocused(eng, eqStr), Some("new"), eqStr))?;
+
+    let d = defaultConfig();
+    let cfg = Configuration {
+        modifiers: d.modifiers, workspaceMode: "virtual", workspaceCount: 4,
+        masterRatio: 0.5, ratioStep: d.ratioStep, masterCount: 1,
+        outerGap: 0.0, innerGap: 0.0, ignoreApps: d.ignoreApps,
+        appWorkspaces: [("com.apple.Safari", WsIndex(2)), ("com.hnc.Discord", WsIndex(2))],
+        floatWindows: d.floatWindows, statusFormat: d.statusFormat,
+        statusTemplate: d.statusTemplate, statusShowIcon: d.statusShowIcon,
+        workspaceCurrent: d.workspaceCurrent, workspaceOther: d.workspaceOther,
+        statusFonts: d.statusFonts, statusFontSize: d.statusFontSize, statusCommands: d.statusCommands,
+        spaceLabels: d.spaceLabels, workspaceIcons: d.workspaceIcons,
+        statusTextFile: d.statusTextFile, statusStateFile: d.statusStateFile,
+    };
+    let scr = sampleScreen();
+    let fullRect = rectNew(0.0, 25.0, 1440.0, 875.0);
+
+    // 2. Fullscreen mode: cross-workspace new window into target ws that ALREADY has an old top window
+    let mgr = managerCoreNew(cfg, None);
+    let term = sampleCand(1, 101, 1001, "com.apple.Terminal", "term");
+    let oldSafari = sampleCand(2, 102, 1002, "com.apple.Safari", "safari-old");
+    let _ = managerCoreRefreshWithFrontmostPid(mgr, false, 10.0, [scr], [term, oldSafari], Nil, [101, 102], [101, 102], Nil, true, Some(1), Some(1001), false);
+    // Set ws 0 and ws 1 both to Full (layoutMode = 2)
+    managerCoreSetLayoutMode(mgr, 2);
+    let _ = managerCoreSwitchWorkspace(mgr, 1, 11.0, true, Some(1), Nil);
+    managerCoreSetLayoutMode(mgr, 2);
+    // Switch back to ws 0 (leaving oldSafari as ws 1's previous top window)
+    let _ = managerCoreSwitchWorkspace(mgr, 0, 12.0, true, Some(2), Nil);
+
+    // Open a brand-new Discord window on ws 1 (different app than oldSafari, Full mode)
+    let newDiscord = sampleCand(3, 103, 1003, "com.hnc.Discord", "discord-new");
+    let crossOut = managerCoreRefreshWithFrontmostPid(mgr, false, 13.0, [scr], [term, oldSafari, newDiscord], Nil, [101, 102, 103], [101, 102, 103], Nil, true, Some(3), Some(1003), false);
+    let crossSnap = managerCoreStatusSnapshot(mgr, 13.0, Some(3));
+    assertTrue("fullscreen cross-ws new window switches to ws 1", crossOut.activeWorkspace == 1)?;
+    assertTrue("fullscreen cross-ws new window becomes active focused window",
+        optEqBy(vwActiveFocused(mgr.virtualEngine, eqI64), Some(3), eqI64)
+        && optEqBy(crossSnap.focusedWindowKey, Some(3), eqI64))?;
+    assertTrue("fullscreen cross-ws emits single EffFocus on new window (never old top window)",
+        listEqualsBy(focusKeysOf(crossOut.effects), [3], eqI64))?;
+    assertTrue("fullscreen cross-ws tiles new window to full frame",
+        optEqBy(frameForKey(crossOut.windowFrames, 3), Some(fullRect), (a, b) -> a == b))?;
+    assertTrue("fullscreen switch skips raising occluded non-focused tiled window",
+        !managerCoreShouldRaiseDuringSwitch(mgr, 2, 3))?;
+    assertTrue("fullscreen switch skips self raise",
+        !managerCoreShouldRaiseDuringSwitch(mgr, 3, 3))?;
+
+    // 3. Fullscreen mode: cross-workspace new window with frontmostKey=None (frontmostPid fallback)
+    //    even while programmaticFocusKey still points at oldSafari (stale focus delivery in flight!)
+    let mgrRace = managerCoreNew(cfg, None);
+    let _ = managerCoreRefreshWithFrontmostPid(mgrRace, false, 20.0, [scr], [term, oldSafari], Nil, [101, 102], [101, 102], Nil, true, Some(1), Some(1001), false);
+    managerCoreSetLayoutMode(mgrRace, 2);
+    let _ = managerCoreSwitchWorkspace(mgrRace, 1, 21.0, true, Some(1), Nil);
+    managerCoreSetLayoutMode(mgrRace, 2);
+    let _ = managerCoreSwitchWorkspace(mgrRace, 0, 22.0, true, Some(2), Nil);
+    // Stale programmaticFocusKey pointing to oldSafari (key 2) at t=23.0 while suppressExternalFocusUntil expired
+    mgrRace.programmaticFocusKey <- Some(2);
+    mgrRace.programmaticFocusUntil <- 23.4;
+    let newSafari2 = sampleCand(5, 105, 1002, "com.apple.Safari", "safari-race");
+    let raceOut = managerCoreRefreshWithFrontmostPid(mgrRace, false, 23.0, [scr], [term, oldSafari, newSafari2], Nil, [101, 102, 105], [101, 102, 105], Nil, true, None, Some(1002), false);
+    assertTrue("fullscreen stale progFocusKey + frontmostPid fallback switches to ws 1", raceOut.activeWorkspace == 1)?;
+    assertTrue("fullscreen stale progFocusKey + frontmostPid fallback focuses NEW window (not oldSafari)",
+        optEqBy(vwActiveFocused(mgrRace.virtualEngine, eqI64), Some(5), eqI64)
+        && listEqualsBy(focusKeysOf(raceOut.effects), [5], eqI64))?;
+
+    // 4. Fullscreen mode: app activation fires BEFORE new window discovery (appFocusedKey=None),
+    //    switching to ws 1 and setting programmaticFocusKey=oldSafari + suppressExternalFocusUntil;
+    //    then the new window arrives on the NOW-active ws 1 (both with frontmostKey=Some(new) and frontmostKey=None).
+    let _ = managerCoreSwitchWorkspace(mgr, 0, 30.0, true, Some(3), Nil);
+    let _ = managerCoreHandleAppActivated(mgr, 1002, 31.0, true, false, None, Nil);
+    assertTrue("app activation with None switches to ws 1", vwActive(mgr.virtualEngine) == 1)?;
+    // 4a. Discovered with frontmostKey == Some(newWin)
+    let newSafariAct1 = sampleCand(6, 106, 1002, "com.apple.Safari", "safari-act-1");
+    let actDisc1 = managerCoreRefreshWithFrontmostPid(mgr, false, 31.05, [scr], [term, oldSafari, newDiscord, newSafariAct1], Nil, [101, 102, 103, 106], [101, 102, 103, 106], Nil, true, Some(6), Some(1002), false);
+    assertTrue("post-activate fullscreen discovery (frontmostKey=Some) focuses new window",
+        actDisc1.activeWorkspace == 1
+        && optEqBy(vwActiveFocused(mgr.virtualEngine, eqI64), Some(6), eqI64)
+        && listEqualsBy(focusKeysOf(actDisc1.effects), [6], eqI64))?;
+    // 4b. Discovered with frontmostKey == None, frontmostPid == Some(1002) while guard still active
+    let _ = managerCoreSwitchWorkspace(mgr, 0, 32.0, true, Some(6), Nil);
+    let _ = managerCoreHandleAppActivated(mgr, 1002, 33.0, true, false, None, Nil);
+    let newSafariAct2 = sampleCand(7, 107, 1002, "com.apple.Safari", "safari-act-2");
+    let actDisc2 = managerCoreRefreshWithFrontmostPid(mgr, false, 33.05, [scr], [term, oldSafari, newDiscord, newSafariAct1, newSafariAct2], Nil, [101, 102, 103, 106, 107], [101, 102, 103, 106, 107], Nil, true, None, Some(1002), false);
+    assertTrue("post-activate fullscreen discovery (frontmostPid fallback during guard) focuses new window",
+        actDisc2.activeWorkspace == 1
+        && optEqBy(vwActiveFocused(mgr.virtualEngine, eqI64), Some(7), eqI64)
+        && listEqualsBy(focusKeysOf(actDisc2.effects), [7], eqI64))?;
+
+    // 5. Fullscreen mode: current workspace new window right after switching (programmaticFocusKey still active)
+    let _ = managerCoreSwitchWorkspace(mgr, 0, 40.0, true, Some(7), Nil);
+    // Switch back to ws 1 (sets programmaticFocusKey=Some(7), programmaticFocusUntil=41.45)
+    let _ = managerCoreSwitchWorkspace(mgr, 1, 41.0, true, Some(1), Nil);
+    let curNew = sampleCand(8, 108, 1003, "com.hnc.Discord", "discord-cur-new");
+    let curOut = managerCoreRefreshWithFrontmostPid(mgr, false, 41.1, [scr], [term, oldSafari, newDiscord, newSafariAct1, newSafariAct2, curNew], Nil, [101, 102, 103, 106, 107, 108], [101, 102, 103, 106, 107, 108], Nil, true, Some(8), Some(1003), false);
+    assertTrue("current fullscreen ws new window overrides stale progFocusKey and gets focus",
+        curOut.activeWorkspace == 1
+        && optEqBy(vwActiveFocused(mgr.virtualEngine, eqI64), Some(8), eqI64)
+        && listEqualsBy(focusKeysOf(curOut.effects), [8], eqI64))?;
+
+    // Background window on current fullscreen workspace (frontmostKey still old top window 8) must NOT steal focus
+    let curBg = sampleCand(9, 109, 1002, "com.apple.Safari", "safari-cur-bg");
+    let curBgOut = managerCoreRefreshWithFrontmostPid(mgr, false, 42.0, [scr], [term, oldSafari, newDiscord, newSafariAct1, newSafariAct2, curNew, curBg], Nil, [101, 102, 103, 106, 107, 108, 109], [101, 102, 103, 106, 107, 108, 109], Nil, true, Some(8), Some(1003), false);
+    assertTrue("background window on current fullscreen ws does NOT steal focus from key 8",
+        optEqBy(vwActiveFocused(mgr.virtualEngine, eqI64), Some(8), eqI64)
+        && listEqualsBy(focusKeysOf(curBgOut.effects), [8], eqI64))?;
+
+    // 6. Verify guard still blocks stale frontmostPid for a HIDDEN workspace during switch guard
+    let _ = managerCoreSwitchWorkspace(mgr, 0, 50.0, true, Some(8), Nil);
+    let hiddenBg = sampleCand(10, 110, 1002, "com.apple.Safari", "safari-hidden-bg");
+    let hiddenBgOut = managerCoreRefreshWithFrontmostPid(mgr, false, 50.1, [scr], [term, oldSafari, newDiscord, newSafariAct1, newSafariAct2, curNew, curBg, hiddenBg], Nil, [101, 102, 103, 106, 107, 108, 109, 110], [101, 102, 103, 106, 107, 108, 109, 110], Nil, true, None, Some(1002), false);
+    assertTrue("hidden ws popup with stale frontmostPid during switch guard stays parked on ws 1",
+        hiddenBgOut.activeWorkspace == 0
+        && listAny(hiddenBgOut.effects, (e) -> match e { EffSetPosition { key, x: _, y: _ } -> key == 10, _ -> false }))?;
+
+    // 7. Tall mode DOES allow raising non-focused windows during switch
+    let _ = managerCoreSwitchWorkspace(mgr, 1, 51.0, true, Some(1), Nil);
+    managerCoreSetLayoutMode(mgr, 0);
+    assertTrue("tall mode allows raising non-focused tiled window during switch",
+        managerCoreShouldRaiseDuringSwitch(mgr, 2, 8))?;
+
+    // 8. Multi-window app activation with appFocusedKey=None prefers the workspace's focused window
+    let _ = managerCoreSwitchWorkspace(mgr, 0, 52.0, true, Some(8), Nil);
+    vwSetFocusFor(mgr.virtualEngine, 1, Some(6), eqI64);
+    let prefAct = managerCoreHandleAppActivated(mgr, 1002, 53.0, true, false, None, Nil);
+    assertTrue("app activation with None prefers focused Safari window 6 over older Safari windows",
+        prefAct.activeWorkspace == 1
+        && listEqualsBy(focusKeysOf(prefAct.effects), [6], eqI64))?;
+
+    Ok(())
+}
+
 def runSuite(): Result Void String = {
     testLayout()?;
     printLn("  [PASS] layout & area conservation");
@@ -979,6 +1138,8 @@ def runSuite(): Result Void String = {
     printLn("  [PASS] Multi-monitor bijection, cross-screen swap, move, focus & hotplug");
     testNewWindowFollowFocus()?;
     printLn("  [PASS] New window follow-focus, session restore restraint & multi-monitor rules");
+    testFullscreenNewWindowFocus()?;
+    printLn("  [PASS] Fullscreen new-window focus, stale progFocusKey override, post-activate race & z-order guard");
     Ok(())
 }
 

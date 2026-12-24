@@ -96,7 +96,14 @@ pub def requestWindowFocus(
                         let frontErr = withForeignPtr(app, (ap) ->
                             withId(sFront, (fp) -> c_AXUIElementSetAttributeValue(ap, fp, kTrue))
                         );
-                        frontErr == kAXErrorSuccess()
+                        if (frontErr == kAXErrorSuccess()) {
+                            // Re-assert Z-order after app activation in case the app briefly
+                            // brought its previous key window to the front.
+                            let _ = withForeignPtr(window, (wp) ->
+                                withId(sRaise, (rp) -> c_AXUIElementPerformAction(wp, rp))
+                            );
+                            true
+                        } else false
                     }
                 } else false
             } else false;

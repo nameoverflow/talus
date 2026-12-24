@@ -8,13 +8,13 @@
 ///   `ExecEvent`) via `MVar`/`Chan`/`Actor`.
 
 use std.option.{Option, Some, None}
-use std.list.{listLen, listRev, listFilter, listAny, listAppend}
+use std.list.{listLen, listRev, listFilter, listAny, listAppend, listMap}
 use std.conc.{
     AtomicInt, atomicNew, atomicAdd,
     MVar, mvarNew, mvarTake, mvarPut,
     Chan, chanUnbounded, chanSend, chanTryRecv,
     Actor, actorSpawn, actorSend, actorCall, actorAsk, actorStop,
-    Task
+    Task, spawn, await
 }
 use sys.ffi.{fnPtrRaw, fnPtrTyped}
 use util.{eqInt, eqI64, listContainsBy, listFindBy}
@@ -1166,27 +1166,79 @@ pub def executorRaiseWindow(ex: WindowExecutor, pid: Int, key: Int64): Void = {
     ))
 }
 
-pub def executorRequestFocus(ex: WindowExecutor, pid: Int, key: Int64, legacy: Bool): Void = {
+pub def executorRaiseWindowsThenFocus(
+    ex: WindowExecutor,
+    raiseTargets: List (Int, Int64),
+    pid: Int,
+    key: Int64,
+    legacy: Bool
+): Void = {
     let w = executorWorker(ex, pid);
     let useMain = ex.useMainQueue;
-    if (executorHasDeferredParks(ex)) {
-        let rev = cellGet(ex.phaseRev) + intToI64(1);
-        cellSet(ex.phaseRev, rev);
-        cellSet(ex.awaitingFocusAckRev, Some(rev));
-        let localEv = ex.localEvents;
-        if (useMain) schedulePhase1FocusFallback(60, rev) else ();
-        actorSend(w.actor, (st) -> {
+    let hasParks = executorHasDeferredParks(ex);
+    let rev = if (hasParks) {
+        let nextRev = cellGet(ex.phaseRev) + intToI64(1);
+        cellSet(ex.phaseRev, nextRev);
+        cellSet(ex.awaitingFocusAckRev, Some(nextRev));
+        if (useMain) schedulePhase1FocusFallback(60, nextRev) else ();
+        nextRev
+    } else intToI64(0);
+    let localEv = ex.localEvents;
+    let focusActor = w.actor;
+
+    if (listLen(raiseTargets) == 0) {
+        actorSend(focusActor, (st) -> {
             let _ = focusWindowInActor(st, key, legacy, useMain);
-            let ev = ExecPhase1Focused { rev: rev };
-            if (useMain) postMainExecEvent(ev) else { let _ = chanSend(localEv, ev); () }
+            if (hasParks) {
+                let ev = ExecPhase1Focused { rev: rev };
+                if (useMain) postMainExecEvent(ev) else { let _ = chanSend(localEv, ev); () }
+            } else ()
         })
     } else {
-        actorSend(w.actor, (st) -> {
-            let _ = focusWindowInActor(st, key, legacy, useMain);
-            ()
-        })
+        // Resolve (Actor, key) pairs on the main thread so the coordinator task only touches Send values.
+        let raiseOps = listMap(raiseTargets, (p: (Int, Int64)) -> {
+            let (rpid, rkey) = p;
+            ((executorWorker(ex, rpid)).actor, rkey)
+        });
+        let _ = spawn(() -> {
+            let tasksRev: Cell (List (Task Void)) = cellNew(Nil);
+            let cr = cellNew(raiseOps);
+            while (match cellGet(cr) { Nil -> false, _ -> true }) {
+                match cellGet(cr) {
+                    Cons((rActor, rKey), rr) -> {
+                        let t = actorCall(rActor, (st) -> withAutoreleasePool(() ->
+                            match lookupElement(st, rKey) {
+                                Some(el) -> raiseWindowOnly(el),
+                                None -> (),
+                            }
+                        ));
+                        cellSet(tasksRev, Cons(t, cellGet(tasksRev)));
+                        cellSet(cr, rr)
+                    },
+                    Nil -> (),
+                }
+            };
+            let ct = cellNew(cellGet(tasksRev));
+            while (match cellGet(ct) { Nil -> false, _ -> true }) {
+                match cellGet(ct) {
+                    Cons(t, rt) -> { await(t); cellSet(ct, rt) },
+                    Nil -> (),
+                }
+            };
+            actorSend(focusActor, (st) -> {
+                let _ = focusWindowInActor(st, key, legacy, useMain);
+                if (hasParks) {
+                    let ev = ExecPhase1Focused { rev: rev };
+                    if (useMain) postMainExecEvent(ev) else { let _ = chanSend(localEv, ev); () }
+                } else ()
+            })
+        });
+        ()
     }
 }
+
+pub def executorRequestFocus(ex: WindowExecutor, pid: Int, key: Int64, legacy: Bool): Void =
+    executorRaiseWindowsThenFocus(ex, Nil, pid, key, legacy)
 
 pub def executorFocusedKeyForPid(ex: WindowExecutor, pid: Int): Option Int64 =
     match listFindBy(cellGet(ex.workers), (p) -> { let (wp, _) = p; wp == pid }) {
