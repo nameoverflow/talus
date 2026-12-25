@@ -1,7 +1,8 @@
 /// Accessibility window geometry I/O:
 /// - Batch `AXUIElementCopyMultipleAttributeValues` frame reads with fallback
 /// - `withoutAXAnimations`: temporarily disables/restores `AXEnhancedUserInterface`
-/// - `axSetFrame`: position-only fast path, size->position->size sequence, read-back + 16ms settle retry.
+/// - `axSetFrame`: adaptive minimal sequence (`pos`, `size`, `pos->size`, `size->pos`, or
+///   `size->pos->size` fallback for mixed-axis / unknown current frames) + read-back & 16ms settle retry.
 
 use std.option.{Option, Some, None}
 use std.math.abs
@@ -245,8 +246,32 @@ pub def axSetFrameWithAccess(
         Some(cur) -> abs(cur.w - target.w) < 1.0 && abs(cur.h - target.h) < 1.0,
         None -> false,
     };
+    let samePos = match current {
+        Some(cur) -> abs(cur.x - target.x) < 1.0 && abs(cur.y - target.y) < 1.0,
+        None -> false,
+    };
+    let fitsAtTarget = match current {
+        Some(cur) -> cur.w <= target.w + 1.0 && cur.h <= target.h + 1.0,
+        None -> false,
+    };
+    let shrinksInPlace = match current {
+        Some(cur) -> target.w <= cur.w + 1.0 && target.h <= cur.h + 1.0,
+        None -> false,
+    };
     let err = if (sameSize) {
         (io.position)(target.x, target.y)
+    } else if (samePos) {
+        (io.size)(target.w, target.h)
+    } else if (fitsAtTarget) {
+        // Growing in both axes: moving to target origin first keeps the smaller
+        // current window inside target bounds, avoiding a clamped intermediate AXSize.
+        let moved = (io.position)(target.x, target.y);
+        if (moved == kAXErrorSuccess()) (io.size)(target.w, target.h) else moved
+    } else if (shrinksInPlace) {
+        // Shrinking in both axes: resizing first keeps the smaller target inside
+        // current bounds, avoiding position clamping without a second AXSize.
+        let resized = (io.size)(target.w, target.h);
+        if (resized == kAXErrorSuccess()) (io.position)(target.x, target.y) else resized
     } else {
         let _ = (io.size)(target.w, target.h);
         let moved = (io.position)(target.x, target.y);
