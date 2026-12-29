@@ -64,6 +64,80 @@ pub def raiseWindowOnly(window: ForeignPtr): Void = {
     ()
 }
 
+/// Re-assert main/key state and Z-order for a specific window after an app-level activation
+/// (prevents multi-window apps sharing one PID from leaving their previous main window on top).
+pub def reassertWindowFocus(window: ForeignPtr, includeFocused: Bool): Void = {
+    let sMain = nsString("AXMain");
+    let sFocused = nsString("AXFocused");
+    let sRaise = nsString("AXRaise");
+    match cfBooleanTrue() {
+        None -> raiseWindowOnly(window),
+        Some(kTrue) -> {
+            let _ = withForeignPtr(window, (wp) ->
+                withId(sMain, (mp) -> c_AXUIElementSetAttributeValue(wp, mp, kTrue))
+            );
+            if (includeFocused) {
+                let _ = withForeignPtr(window, (wp) ->
+                    withId(sFocused, (fp) -> c_AXUIElementSetAttributeValue(wp, fp, kTrue))
+                );
+                ()
+            } else ();
+            let _ = withForeignPtr(window, (wp) ->
+                withId(sRaise, (rp) -> c_AXUIElementPerformAction(wp, rp))
+            );
+            ()
+        },
+    }
+}
+
+pub data FocusAccess {
+    FocusAccess {
+        setMain: () -> Int,
+        setFocused: () -> Int,
+        raise: () -> Int,
+        setFrontmost: () -> Int,
+        isFrontmost: () -> Bool,
+        legacyActivate: () -> Void,
+    }
+}
+
+/// Pure focus-ordering policy shared by production AX calls and unit tests.
+/// - Same-app fast path: `main` + `raise` only (2 AX calls).
+/// - Cross-app fast path: `main` + `raise` + `frontmost` + re-assert `main` + `raise`.
+/// - Legacy/fallback path: `main` + `focused` + `raise` + `frontmost` + `legacyActivate` + `main` + `raise`.
+/// Returns `true` if the non-legacy fast path succeeded, `false` if legacy fallback ran.
+pub def requestWindowFocusWithAccess(legacy: Bool, io: FocusAccess): Bool = {
+    let fastOk = if (!legacy) {
+        let mainErr = (io.setMain)();
+        let raiseErr = (io.raise)();
+        if (mainErr == kAXErrorSuccess() && raiseErr == kAXErrorSuccess()) {
+            if ((io.isFrontmost)()) true
+            else {
+                let frontErr = (io.setFrontmost)();
+                if (frontErr == kAXErrorSuccess()) {
+                    // Re-assert BOTH AXMain and Z-order after app activation so same-PID
+                    // multi-window apps cannot leave their previous main window on top.
+                    let _ = (io.setMain)();
+                    let _ = (io.raise)();
+                    true
+                } else false
+            }
+        } else false
+    } else false;
+
+    if (fastOk) true
+    else {
+        let _ = (io.setMain)();
+        let _ = (io.setFocused)();
+        let _ = (io.raise)();
+        let _ = (io.setFrontmost)();
+        (io.legacyActivate)();
+        let _ = (io.setMain)();
+        let _ = (io.raise)();
+        false
+    }
+}
+
 /// Request focus for `window` belonging to `app` (`pid`).
 /// Returns `true` if the non-legacy fast path succeeded, `false` if legacy fallback ran.
 pub def requestWindowFocus(
@@ -83,51 +157,23 @@ pub def requestWindowFocus(
             false
         },
         Some(kTrue) -> {
-            let fastOk = if (!legacy) {
-                let mainErr = withForeignPtr(window, (wp) ->
+            let io = FocusAccess {
+                setMain: () -> withForeignPtr(window, (wp) ->
                     withId(sMain, (mp) -> c_AXUIElementSetAttributeValue(wp, mp, kTrue))
-                );
-                let raiseErr = withForeignPtr(window, (wp) ->
-                    withId(sRaise, (rp) -> c_AXUIElementPerformAction(wp, rp))
-                );
-                if (mainErr == kAXErrorSuccess() && raiseErr == kAXErrorSuccess()) {
-                    if (isFrontmostPid(pid)) true
-                    else {
-                        let frontErr = withForeignPtr(app, (ap) ->
-                            withId(sFront, (fp) -> c_AXUIElementSetAttributeValue(ap, fp, kTrue))
-                        );
-                        if (frontErr == kAXErrorSuccess()) {
-                            // Re-assert Z-order after app activation in case the app briefly
-                            // brought its previous key window to the front.
-                            let _ = withForeignPtr(window, (wp) ->
-                                withId(sRaise, (rp) -> c_AXUIElementPerformAction(wp, rp))
-                            );
-                            true
-                        } else false
-                    }
-                } else false
-            } else false;
-
-            if (fastOk) true
-            else {
-                let _ = withForeignPtr(window, (wp) ->
-                    withId(sMain, (mp) -> c_AXUIElementSetAttributeValue(wp, mp, kTrue))
-                );
-                let _ = withForeignPtr(window, (wp) ->
+                ),
+                setFocused: () -> withForeignPtr(window, (wp) ->
                     withId(sFocused, (fp) -> c_AXUIElementSetAttributeValue(wp, fp, kTrue))
-                );
-                let _ = withForeignPtr(window, (wp) ->
+                ),
+                raise: () -> withForeignPtr(window, (wp) ->
                     withId(sRaise, (rp) -> c_AXUIElementPerformAction(wp, rp))
-                );
-                let _ = withForeignPtr(app, (ap) ->
+                ),
+                setFrontmost: () -> withForeignPtr(app, (ap) ->
                     withId(sFront, (fp) -> c_AXUIElementSetAttributeValue(ap, fp, kTrue))
-                );
-                onLegacyActivate(pid);
-                let _ = withForeignPtr(window, (wp) ->
-                    withId(sRaise, (rp) -> c_AXUIElementPerformAction(wp, rp))
-                );
-                false
-            }
+                ),
+                isFrontmost: () -> isFrontmostPid(pid),
+                legacyActivate: () -> onLegacyActivate(pid),
+            };
+            requestWindowFocusWithAccess(legacy, io)
         },
     }
 }

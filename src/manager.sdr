@@ -951,6 +951,14 @@ def emitFocus(core: ManagerCore, w: TrackedWindow, now: Float, effRev: Cell (Lis
     effRev <- Cons(EffFocus { key: w.key, pid: w.pid }, @effRev)
 }
 
+def emitFocusIfAbsent(core: ManagerCore, w: TrackedWindow, now: Float, effRev: Cell (List WindowEffect)): Void = {
+    let alreadyEmitted = listAny(@effRev, (e) -> match e {
+        EffFocus { key, pid: _ } -> key == w.key,
+        _ -> false,
+    });
+    if (!alreadyEmitted) emitFocus(core, w, now, effRev) else ()
+}
+
 def emitRelinquishFocus(core: ManagerCore, effRev: Cell (List WindowEffect)): Void = {
     core.lastFocused <- None;
     core.programmaticFocusKey <- None;
@@ -1745,17 +1753,9 @@ pub def managerCoreRefreshWithFrontmostPid(
                         None -> if (listLen(vwActiveWindows(core.virtualEngine)) == 0) emitRelinquishFocus(core, effRev) else (),
                     }
                 } else match followFocusKeyOpt {
-                    Some(fk) -> {
-                        let alreadyEmitted = listAny(@effRev, (e) -> match e {
-                            EffFocus { key, pid: _ } -> key == fk,
-                            _ -> false,
-                        });
-                        if (!alreadyEmitted) {
-                            match mapGetI64(@core.windowByKey, fk) {
-                                Some(win) -> emitFocus(core, win, now, effRev),
-                                None -> (),
-                            }
-                        } else ()
+                    Some(fk) -> match mapGetI64(@core.windowByKey, fk) {
+                        Some(win) -> emitFocusIfAbsent(core, win, now, effRev),
+                        None -> (),
                     },
                     None -> if (listLen(autoShifted) > 0 && frontWasShifted) {
                         match vwActiveFocused(core.virtualEngine, eqI64) {
@@ -1899,7 +1899,7 @@ pub def managerCoreHandleAxFocus(
                 let effRev: Cell (List WindowEffect) = cell Nil;
                 managerCoreTile(core, now, frontmostKey, effRev);
                 match mapGetI64(@core.windowByKey, fk) {
-                    Some(win) -> emitFocus(core, win, now, effRev),
+                    Some(win) -> emitFocusIfAbsent(core, win, now, effRev),
                     None -> (),
                 };
                 managerCoreRecordSessionState(core);
@@ -1975,7 +1975,7 @@ pub def managerCoreHandleAppActivated(
                     let effRev: Cell (List WindowEffect) = cell Nil;
                     managerCoreTile(core, now, Some(tk), effRev);
                     match mapGetI64(@core.windowByKey, tk) {
-                        Some(win) -> emitFocus(core, win, now, effRev),
+                        Some(win) -> emitFocusIfAbsent(core, win, now, effRev),
                         None -> (),
                     };
                     managerCoreRecordSessionState(core);
@@ -2599,6 +2599,37 @@ pub def managerCoreApplyConfig(
     };
     makeOutput(core, listRev(cellGet(effRev)), true, None, None)
 }
+
+pub data AppActivationPlan {
+    AppActSwitchNow,
+    AppActWaitForDiscovery,
+    AppActWaitThenSwitch,
+}
+
+/// Decide how to handle `NSWorkspaceDidActivateApplicationNotification` without racing
+/// a brand-new window (e.g., same-PID Mini Zen) against the app's existing main window.
+pub def managerCorePlanAppActivation(
+    focusedKnown: Bool,
+    focusedUnknown: Bool,
+    appHasVisibleWindows: Bool
+): AppActivationPlan =
+    if (focusedKnown) AppActSwitchNow
+    else if (focusedUnknown) AppActWaitForDiscovery
+    else if (appHasVisibleWindows) AppActSwitchNow
+    else AppActWaitThenSwitch
+
+/// Decide whether a passive same-workspace Full-mode focus re-assert should yield because
+/// a brand-new/different window became frontmost while geometry writes were running.
+pub def managerCoreShouldYieldPassiveFocus(
+    wasAlreadyFocused: Bool,
+    isLiveUnknown: Bool,
+    liveKeyOpt: Option Int64,
+    targetKey: Int64
+): Bool =
+    wasAlreadyFocused && (isLiveUnknown || (match liveKeyOpt {
+        Some(lk) -> lk != targetKey,
+        None -> false,
+    }))
 
 pub def managerCoreShouldRaiseDuringSwitch(core: ManagerCore, key: Int64, focusedKey: Int64): Bool =
     if (key == focusedKey) false

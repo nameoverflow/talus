@@ -31,7 +31,7 @@ use macos.ffi.{
     axCreateApplication, dispatchMainQueue, readPtrAt, objcClassOpt
 }
 use macos.ax_io.{axValue, axCopyString, axCopyBool, axGetFrame, axSetFrameRaw, rawSetPosition, withoutAXAnimationsForApp}
-use macos.window_focus.{requestWindowFocus, raiseWindowOnly, activateRunningAppPid}
+use macos.window_focus.{requestWindowFocus, raiseWindowOnly, reassertWindowFocus, activateRunningAppPid}
 use objc.{
     objcSel, objcAllocateClass, objcAddMethod, objcRegisterClass,
     nsString, withId, withAutoreleasePool
@@ -60,6 +60,8 @@ pub data ExecEvent {
     },
     ExecLegacyActivate {
         pid: Int,
+        key: Int64,
+        rev: Int64,
     },
     ExecCustomSignal {
         tag: Int,
@@ -655,32 +657,46 @@ def discoverAppInActor(
     }
 })
 
-def focusWindowInActor(st: AppExecState, key: Int64, legacy: Bool, useMainQueue: Bool): Bool =
+/// Distinguishes an app that has NO focused/main window from one whose focused/main
+/// window is an unindexed (typically brand-new or unmanaged) window not yet in `st.elements`.
+pub data FocusedWindowState {
+    FocusedWinNone,
+    FocusedWinUnknown,
+    FocusedWinKnown(Int64),
+}
+
+def focusWindowInActor(st: AppExecState, key: Int64, legacy: Bool, useMainQueue: Bool, rev: Int64): Bool =
     withAutoreleasePool(() ->
         match lookupElement(st, key) {
             None -> false,
             Some(el) ->
                 requestWindowFocus(el, st.axApp, st.pid, legacy, (p) ->
-                    if (useMainQueue) postMainExecEvent(ExecLegacyActivate { pid: p })
+                    if (useMainQueue) postMainExecEvent(ExecLegacyActivate { pid: p, key: key, rev: rev })
                     else activateRunningAppPid(p)
                 ),
         }
     )
 
-def focusedWindowKeyInActor(st: AppExecState): Option Int64 =
+def focusedWindowStateInActor(st: AppExecState): FocusedWindowState =
     withAutoreleasePool(() -> {
         let winOpt = match axValue(st.axApp, "AXFocusedWindow") {
             Some(w) -> Some(w),
             None -> axValue(st.axApp, "AXMainWindow"),
         };
         match winOpt {
-            None -> None,
+            None -> FocusedWinNone,
             Some(wfp) -> match listFindBy(cellGet(st.elements), (p) -> { let (_, fp) = p; cfEqual(fp, wfp) }) {
-                Some((k, _)) -> Some(k),
-                None -> None,
+                Some((k, _)) -> FocusedWinKnown(k),
+                None -> FocusedWinUnknown,
             },
         }
     })
+
+def focusedWindowKeyInActor(st: AppExecState): Option Int64 =
+    match focusedWindowStateInActor(st) {
+        FocusedWinKnown(k) -> Some(k),
+        _ -> None,
+    }
 
 def liveFrameInActor(st: AppExecState, key: Int64): Option Rect =
     withAutoreleasePool(() ->
@@ -821,6 +837,7 @@ pub data WindowExecutor {
         appliedCount: Cell Int64,
         focusAction: Cell (Option (() -> Void)),
         focusRevision: Cell Int64,
+        dispatchedFocusRev: Cell Int64,
         focusKey: Cell (Option Int64),
         focusPid: Cell (Option Int),
         onResult: Cell (Option ((Int64, Int) -> Void)),
@@ -844,6 +861,7 @@ pub def windowExecutorNew(backend: ApplyBackend, useMainQueue: Bool): WindowExec
         appliedCount: cellNew(intToI64(0)),
         focusAction: cellNew(None),
         focusRevision: cellNew(intToI64(0)),
+        dispatchedFocusRev: cellNew(intToI64(0)),
         focusKey: cellNew(None),
         focusPid: cellNew(None),
         onResult: cellNew(None),
@@ -900,6 +918,9 @@ pub def executorCancelFocus(ex: WindowExecutor): Void = {
     cellSet(ex.focusKey, None);
     cellSet(ex.focusPid, None)
 }
+
+pub def executorInvalidateDispatchedFocus(ex: WindowExecutor): Void =
+    cellSet(ex.dispatchedFocusRev, cellGet(ex.dispatchedFocusRev) + intToI64(1))
 
 def dispatchGoalsNow(ex: WindowExecutor, goals: List WindowGoal): Void = {
     let cg = cellNew(goals);
@@ -997,8 +1018,23 @@ pub def executorHandleEvent(ex: WindowExecutor, ev: ExecEvent): Bool = match ev 
         };
         true
     },
-    ExecLegacyActivate { pid: pid } -> {
+    ExecLegacyActivate { pid: pid, key: key, rev: rev } -> {
         activateRunningAppPid(pid);
+        // Re-assert target window AXMain + AXFocused + AXRaise strictly AFTER
+        // NSRunningApplication.activateWithOptions returns on the main thread so
+        // multi-window apps sharing one PID cannot leave their old main window on top.
+        if (rev == cellGet(ex.dispatchedFocusRev)) {
+            match listFindBy(cellGet(ex.workers), (p) -> { let (wp, _) = p; wp == pid }) {
+                Some((_, w)) ->
+                    actorSend(w.actor, (st) -> withAutoreleasePool(() ->
+                        match lookupElement(st, key) {
+                            Some(el) -> reassertWindowFocus(el, true),
+                            None -> (),
+                        }
+                    )),
+                None -> (),
+            }
+        } else ();
         true
     },
     ExecCustomSignal { tag: _ } -> false,
@@ -1062,6 +1098,7 @@ pub def executorSubmit(
 
 pub def executorCancelQueued(ex: WindowExecutor): Void = {
     executorCancelFocus(ex);
+    executorInvalidateDispatchedFocus(ex);
     cellSet(ex.deferredParks, Nil);
     cellSet(ex.awaitingFocusAckRev, None);
     let cw = cellNew(cellGet(ex.workers));
@@ -1085,7 +1122,10 @@ pub def executorForget(ex: WindowExecutor, key: Int64): Void = {
         }
     };
     match cellGet(ex.focusKey) {
-        Some(fk) if (fk == key) -> executorCancelFocus(ex),
+        Some(fk) if (fk == key) -> {
+            executorCancelFocus(ex);
+            executorInvalidateDispatchedFocus(ex)
+        },
         _ -> (),
     }
 }
@@ -1116,7 +1156,10 @@ pub def executorRetainApplications(ex: WindowExecutor, livePids: List Int): Void
         listContainsBy(livePids, g.pid, eqInt)
     ));
     match cellGet(ex.focusPid) {
-        Some(fp) if (!listContainsBy(livePids, fp, eqInt)) -> executorCancelFocus(ex),
+        Some(fp) if (!listContainsBy(livePids, fp, eqInt)) -> {
+            executorCancelFocus(ex);
+            executorInvalidateDispatchedFocus(ex)
+        },
         _ -> (),
     }
 }
@@ -1125,6 +1168,7 @@ pub def executorRetainApplications(ex: WindowExecutor, livePids: List Int): Void
 /// Workers never block waiting on the main thread, so draining cannot deadlock.
 pub def executorFinishSynchronously(ex: WindowExecutor): Void = {
     executorCancelFocus(ex);
+    executorInvalidateDispatchedFocus(ex);
     cellSet(ex.deferredParks, Nil);
     cellSet(ex.awaitingFocusAckRev, None);
     let cw = cellNew(cellGet(ex.workers));
@@ -1175,6 +1219,8 @@ pub def executorRaiseWindowsThenFocus(
 ): Void = {
     let w = executorWorker(ex, pid);
     let useMain = ex.useMainQueue;
+    let dispRev = cellGet(ex.dispatchedFocusRev) + intToI64(1);
+    cellSet(ex.dispatchedFocusRev, dispRev);
     let hasParks = executorHasDeferredParks(ex);
     let rev = if (hasParks) {
         let nextRev = cellGet(ex.phaseRev) + intToI64(1);
@@ -1188,7 +1234,7 @@ pub def executorRaiseWindowsThenFocus(
 
     if (listLen(raiseTargets) == 0) {
         actorSend(focusActor, (st) -> {
-            let _ = focusWindowInActor(st, key, legacy, useMain);
+            let _ = focusWindowInActor(st, key, legacy, useMain, dispRev);
             if (hasParks) {
                 let ev = ExecPhase1Focused { rev: rev };
                 if (useMain) postMainExecEvent(ev) else { let _ = chanSend(localEv, ev); () }
@@ -1226,7 +1272,7 @@ pub def executorRaiseWindowsThenFocus(
                 }
             };
             actorSend(focusActor, (st) -> {
-                let _ = focusWindowInActor(st, key, legacy, useMain);
+                let _ = focusWindowInActor(st, key, legacy, useMain, dispRev);
                 if (hasParks) {
                     let ev = ExecPhase1Focused { rev: rev };
                     if (useMain) postMainExecEvent(ev) else { let _ = chanSend(localEv, ev); () }
@@ -1240,10 +1286,16 @@ pub def executorRaiseWindowsThenFocus(
 pub def executorRequestFocus(ex: WindowExecutor, pid: Int, key: Int64, legacy: Bool): Void =
     executorRaiseWindowsThenFocus(ex, Nil, pid, key, legacy)
 
-pub def executorFocusedKeyForPid(ex: WindowExecutor, pid: Int): Option Int64 =
+pub def executorFocusedWindowStateForPid(ex: WindowExecutor, pid: Int): FocusedWindowState =
     match listFindBy(cellGet(ex.workers), (p) -> { let (wp, _) = p; wp == pid }) {
-        None -> None,
-        Some((_, w)) -> actorAsk(w.actor, (st) -> focusedWindowKeyInActor(st)),
+        None -> FocusedWinNone,
+        Some((_, w)) -> actorAsk(w.actor, (st) -> focusedWindowStateInActor(st)),
+    }
+
+pub def executorFocusedKeyForPid(ex: WindowExecutor, pid: Int): Option Int64 =
+    match executorFocusedWindowStateForPid(ex, pid) {
+        FocusedWinKnown(k) -> Some(k),
+        _ -> None,
     }
 
 pub def executorLiveFrameForWindow(ex: WindowExecutor, pid: Int, key: Int64): Option Rect =

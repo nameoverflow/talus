@@ -37,6 +37,7 @@ use macos.launch_at_login.{
     launchAtLoginStatus, launchAtLoginError, launchAtLoginIsEnabled, launchAtLoginNeedsApproval,
     launchAtLoginSetEnabled, launchAtLoginRefresh
 }
+use macos.window_focus.{FocusAccess, requestWindowFocusWithAccess}
 use macos.executor.{
     WindowGoal, TestApplyMsg, ApplyTestChannel,
     windowExecutorNew, executorSubmit, executorCancelFocus,
@@ -549,11 +550,40 @@ def testMacosCAbiAndCarbonHotkeys(): Result Void String = withAutoreleasePool(()
     Ok(())
 })
 
+def testWindowFocusOrder(): Result Void String = {
+    let runCase = (legacy: Bool, frontmostNow: Bool, frontmostErr: Int, expected: List String, expectFast: Bool, label: String) -> {
+        let ops: Cell (List String) = cellNew(Nil);
+        let fa = FocusAccess {
+            setMain: () -> { cellSet(ops, Cons("main", cellGet(ops))); kAXErrorSuccess() },
+            setFocused: () -> { cellSet(ops, Cons("focused", cellGet(ops))); kAXErrorSuccess() },
+            raise: () -> { cellSet(ops, Cons("raise", cellGet(ops))); kAXErrorSuccess() },
+            setFrontmost: () -> { cellSet(ops, Cons("frontmost", cellGet(ops))); frontmostErr },
+            isFrontmost: () -> frontmostNow,
+            legacyActivate: () -> cellSet(ops, Cons("legacyActivate", cellGet(ops))),
+        };
+        let ok = requestWindowFocusWithAccess(legacy, fa);
+        let actual = listRev(cellGet(ops));
+        assertTrue(label, ok == expectFast && listEqualsBy(actual, expected, (a, b) -> a == b))
+    };
+
+    runCase(false, true, kAXErrorSuccess(), ["main", "raise"], true,
+        "same-app fast path performs minimal main+raise")?;
+    runCase(false, false, kAXErrorSuccess(), ["main", "raise", "frontmost", "main", "raise"], true,
+        "cross-app fast path re-asserts BOTH AXMain and AXRaise after AXFrontmost")?;
+    runCase(true, false, kAXErrorSuccess(), ["main", "focused", "raise", "frontmost", "legacyActivate", "main", "raise"], false,
+        "legacy path re-asserts BOTH AXMain and AXRaise after legacyActivate")?;
+    runCase(false, false, kAXErrorCannotComplete(), ["main", "raise", "frontmost", "main", "focused", "raise", "frontmost", "legacyActivate", "main", "raise"], false,
+        "failed AXFrontmost falls back to legacy path and re-asserts main+raise after legacyActivate")?;
+    Ok(())
+}
+
 def runAll(): Result Void String = {
     testMacosCAbiAndCarbonHotkeys()?;
     printLn("  [PASS] macOS C ABI (32-bit structs/AXError/Boolean) & Carbon RegisterEventHotKey");
     testAxIO()?;
     printLn("  [PASS] AX geometry I/O, animation guard & read-back settle");
+    testWindowFocusOrder()?;
+    printLn("  [PASS] AX focus ordering re-asserts AXMain+AXRaise after app activation");
     testSpacesParser()?;
     printLn("  [PASS] SkyLight native spaces parser");
     testLaunchAtLogin()?;

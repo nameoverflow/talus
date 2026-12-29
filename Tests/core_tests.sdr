@@ -60,6 +60,8 @@ use manager.{
     managerCoreBeginFocusDelivery, managerCoreCancelFocusDelivery,
     managerCoreHandleAxFocus, managerCoreHandleAppActivated, managerCoreSetLayoutMode,
     managerCoreApplyConfig, managerCoreTile, managerCoreHandleKey, managerCoreStatusSnapshot,
+    AppActivationPlan, AppActSwitchNow, AppActWaitForDiscovery, AppActWaitThenSwitch,
+    managerCorePlanAppActivation, managerCoreShouldYieldPassiveFocus,
     managerCoreShouldRaiseDuringSwitch
 }
 
@@ -1119,6 +1121,116 @@ def testFullscreenNewWindowFocus(): Result Void String = {
     Ok(())
 }
 
+def testSamePidMiniWindowFullMode(): Result Void String = {
+    // 1. App activation plan truth table (prevents old main window from beating brand-new same-PID window)
+    assertTrue("known focused window switches immediately",
+        match managerCorePlanAppActivation(true, false, false) { AppActSwitchNow -> true, _ -> false })?;
+    assertTrue("unknown focused window waits for discovery without fallback switch",
+        match managerCorePlanAppActivation(false, true, false) { AppActWaitForDiscovery -> true, _ -> false })?;
+    assertTrue("unknown focused window on visible app still waits for discovery",
+        match managerCorePlanAppActivation(false, true, true) { AppActWaitForDiscovery -> true, _ -> false })?;
+    assertTrue("hidden app with no focused window discovers first then falls back",
+        match managerCorePlanAppActivation(false, false, false) { AppActWaitThenSwitch -> true, _ -> false })?;
+    assertTrue("visible app with no focused window switches now (no workspace jump)",
+        match managerCorePlanAppActivation(false, false, true) { AppActSwitchNow -> true, _ -> false })?;
+
+    // 2. Passive Full-mode focus re-assert yield truth table
+    assertTrue("explicit focus never yields even if live unknown",
+        !managerCoreShouldYieldPassiveFocus(false, true, None, 2))?;
+    assertTrue("explicit focus never yields even if live differs",
+        !managerCoreShouldYieldPassiveFocus(false, false, Some(3), 2))?;
+    assertTrue("passive focus yields when brand-new unknown window becomes focused",
+        managerCoreShouldYieldPassiveFocus(true, true, None, 2))?;
+    assertTrue("passive focus yields when a different window becomes focused",
+        managerCoreShouldYieldPassiveFocus(true, false, Some(3), 2))?;
+    assertTrue("passive focus keeps raising target when target is still focused",
+        !managerCoreShouldYieldPassiveFocus(true, false, Some(2), 2))?;
+    assertTrue("passive focus keeps raising target on transient None",
+        !managerCoreShouldYieldPassiveFocus(true, false, None, 2))?;
+
+    // 3. Same-PID Zen main window(s) + new Mini Zen window in Full mode
+    let d = defaultConfig();
+    let cfg = Configuration {
+        modifiers: d.modifiers, workspaceMode: "virtual", workspaceCount: 4,
+        masterRatio: 0.5, ratioStep: d.ratioStep, masterCount: 1,
+        outerGap: 0.0, innerGap: 0.0, ignoreApps: d.ignoreApps,
+        appWorkspaces: [("app.zen-browser.zen", WsIndex(1)), ("com.mitchellh.ghostty", WsIndex(4))],
+        floatWindows: d.floatWindows, statusFormat: d.statusFormat,
+        statusTemplate: d.statusTemplate, statusShowIcon: d.statusShowIcon,
+        workspaceCurrent: d.workspaceCurrent, workspaceOther: d.workspaceOther,
+        statusFonts: d.statusFonts, statusFontSize: d.statusFontSize, statusCommands: d.statusCommands,
+        spaceLabels: d.spaceLabels, workspaceIcons: d.workspaceIcons,
+        statusTextFile: d.statusTextFile, statusStateFile: d.statusStateFile,
+    };
+    let scr = sampleScreen();
+    let fullRect = rectNew(0.0, 25.0, 1440.0, 875.0);
+    let mgr = managerCoreNew(cfg, None);
+    let zenPid = 88786;
+    let zenMain = sampleCand(1, 1001, zenPid, "app.zen-browser.zen", "Zen Main");
+    let zenAlt = sampleCand(2, 1002, zenPid, "app.zen-browser.zen", "Zen Tab Window");
+    let ghostty = sampleCand(3, 2001, 80262, "com.mitchellh.ghostty", "Ghostty");
+    let _ = managerCoreRefreshWithFrontmostPid(mgr, false, 10.0, [scr], [zenMain, zenAlt, ghostty], Nil, [1001, 1002, 2001], [1001, 1002, 2001], Nil, true, Some(1), Some(zenPid), false);
+    // Set both ws 0 (Zen) and ws 3 (Ghostty) to Full mode
+    managerCoreSetLayoutMode(mgr, 2);
+    let _ = managerCoreSwitchWorkspace(mgr, 3, 11.0, true, Some(1), Nil);
+    managerCoreSetLayoutMode(mgr, 2);
+
+    // 3a. From Ghostty (ws 3), open Mini Zen (same PID 88786, ws 0, Full mode) with frontmostKey=Some(miniZen)
+    let miniZen1 = sampleCand(4, 1004, zenPid, "app.zen-browser.zen", "Mini Zen 1");
+    let crossOut = managerCoreRefreshWithFrontmostPid(mgr, false, 12.0, [scr], [zenMain, zenAlt, ghostty, miniZen1], Nil, [1001, 1002, 2001, 1004], [1001, 1002, 2001, 1004], Nil, true, Some(4), Some(zenPid), false);
+    assertTrue("cross-ws Mini Zen switches to ws 0", crossOut.activeWorkspace == 0)?;
+    assertTrue("cross-ws Mini Zen becomes active focused window over Zen Main",
+        optEqBy(vwActiveFocused(mgr.virtualEngine, eqI64), Some(4), eqI64)
+        && listEqualsBy(focusKeysOf(crossOut.effects), [4], eqI64))?;
+    assertTrue("cross-ws Mini Zen is tiled to full frame",
+        optEqBy(frameForKey(crossOut.windowFrames, 4), Some(fullRect), (a, b) -> a == b))?;
+    assertTrue("Full-mode switch skips raising older same-PID Zen windows",
+        !managerCoreShouldRaiseDuringSwitch(mgr, 1, 4)
+        && !managerCoreShouldRaiseDuringSwitch(mgr, 2, 4))?;
+    assertTrue("Ghostty is parked when switching to ws 0",
+        listAny(crossOut.effects, (e) -> match e { EffSetPosition { key, x: _, y: _ } -> key == 3, _ -> false }))?;
+
+    // 3b. From Ghostty (ws 3), open Mini Zen 2 with transient frontmostKey=None, frontmostPid=Some(zenPid)
+    let _ = managerCoreSwitchWorkspace(mgr, 3, 13.0, true, Some(4), Nil);
+    let miniZen2 = sampleCand(5, 1005, zenPid, "app.zen-browser.zen", "Mini Zen 2");
+    let raceOut = managerCoreRefreshWithFrontmostPid(mgr, false, 14.0, [scr], [zenMain, zenAlt, ghostty, miniZen1, miniZen2], Nil, [1001, 1002, 2001, 1004, 1005], [1001, 1002, 2001, 1004, 1005], Nil, true, None, Some(zenPid), false);
+    assertTrue("cross-ws Mini Zen 2 (frontmostPid fallback) switches to ws 0 and focuses key 5",
+        raceOut.activeWorkspace == 0
+        && optEqBy(vwActiveFocused(mgr.virtualEngine, eqI64), Some(5), eqI64)
+        && listEqualsBy(focusKeysOf(raceOut.effects), [5], eqI64))?;
+
+    // 3c. Same-workspace (already on ws 0 in Full mode): open resizable Mini Zen 3 while Mini Zen 2 was focused
+    let miniZen3 = sampleCand(6, 1006, zenPid, "app.zen-browser.zen", "Mini Zen 3");
+    let sameOut = managerCoreRefreshWithFrontmostPid(mgr, false, 15.0, [scr], [zenMain, zenAlt, ghostty, miniZen1, miniZen2, miniZen3], Nil, [1001, 1002, 2001, 1004, 1005, 1006], [1001, 1002, 2001, 1004, 1005, 1006], Nil, true, Some(6), Some(zenPid), false);
+    assertTrue("same-ws Mini Zen 3 becomes focused window over older same-PID Zen windows",
+        sameOut.activeWorkspace == 0
+        && optEqBy(vwActiveFocused(mgr.virtualEngine, eqI64), Some(6), eqI64)
+        && listEqualsBy(focusKeysOf(sameOut.effects), [6], eqI64))?;
+
+    // 3d. Same-workspace non-resizable (floating) Mini Zen 4 in Full mode stays focused and Zen Main is NOT raised over it
+    let miniZenFloat = CandidateWindow {
+        key: 7, pid: zenPid, bundleId: Some("app.zen-browser.zen"), windowId: Some(1007),
+        title: "Mini Zen Float", frame: rectNew(85.0, 97.0, 900.0, 600.0), isResizable: false,
+    };
+    let floatOut = managerCoreRefreshWithFrontmostPid(mgr, false, 16.0, [scr], [zenMain, zenAlt, ghostty, miniZen1, miniZen2, miniZen3, miniZenFloat], Nil, [1001, 1002, 2001, 1004, 1005, 1006, 1007], [1001, 1002, 2001, 1004, 1005, 1006, 1007], Nil, true, Some(7), Some(zenPid), false);
+    assertTrue("non-resizable Mini Zen 4 becomes focused window in Full mode",
+        floatOut.activeWorkspace == 0
+        && optEqBy(vwActiveFocused(mgr.virtualEngine, eqI64), Some(7), eqI64)
+        && listEqualsBy(focusKeysOf(floatOut.effects), [7], eqI64))?;
+    assertTrue("Full-mode switch skips raising tiled Zen Main over floating Mini Zen 4",
+        !managerCoreShouldRaiseDuringSwitch(mgr, 1, 7))?;
+
+    // 3e. Confirmed no-new-window activation fallback still switches to ws 0 and focuses remembered window
+    let _ = managerCoreSwitchWorkspace(mgr, 3, 17.0, true, Some(7), Nil);
+    vwSetFocusFor(mgr.virtualEngine, 0, Some(1), eqI64);
+    let fallbackAct = managerCoreHandleAppActivated(mgr, zenPid, 18.0, true, false, None, Nil);
+    assertTrue("deferred activation fallback focuses remembered Zen Main window 1",
+        fallbackAct.activeWorkspace == 0
+        && listEqualsBy(focusKeysOf(fallbackAct.effects), [1], eqI64))?;
+
+    Ok(())
+}
+
 def runSuite(): Result Void String = {
     testLayout()?;
     printLn("  [PASS] layout & area conservation");
@@ -1140,6 +1252,8 @@ def runSuite(): Result Void String = {
     printLn("  [PASS] New window follow-focus, session restore restraint & multi-monitor rules");
     testFullscreenNewWindowFocus()?;
     printLn("  [PASS] Fullscreen new-window focus, stale progFocusKey override, post-activate race & z-order guard");
+    testSamePidMiniWindowFullMode()?;
+    printLn("  [PASS] Same-PID Mini Zen Full-mode focus, activation planning & passive focus yield");
     Ok(())
 }
 

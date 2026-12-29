@@ -42,6 +42,7 @@ use status_commands.{
 }
 use manager.{
     ManagerCore, ScreenSpec, CandidateWindow, WindowEffect,
+    AppActivationPlan, AppActSwitchNow, AppActWaitForDiscovery, AppActWaitThenSwitch,
     EffSetFrame, EffSetPosition, EffFocus, EffRelinquishFocus,
     ManagerActionOutput, ManagerStatusSnapshot,
     managerCoreNew, managerCoreClose, managerCoreRefresh, managerCoreRefreshWithFrontmostPid,
@@ -53,6 +54,7 @@ use manager.{
     managerCoreCancelFocusDelivery, managerCoreSetPaused,
     managerCoreApplyConfig, managerCoreRecordSessionState,
     managerCoreRestoreAllParked, managerCoreStatusSnapshot,
+    managerCorePlanAppActivation, managerCoreShouldYieldPassiveFocus,
     managerCoreShouldRaiseDuringSwitch,
     workspaceDigitKeyCodes,
     kvkAnsiH, kvkAnsiL, kvkAnsiJ, kvkAnsiK, kvkAnsiComma, kvkAnsiPeriod,
@@ -94,12 +96,13 @@ use macos.executor.{
     setMainExecEventHandler, postMainExecEvent, scheduleDelayedSignal,
     windowExecutorNew, executorSetOnResult, executorSetOnSettled,
     executorHandleEvent, executorSubmit, executorObserve,
-    executorCancelFocus, executorCancelQueued, executorForget,
+    executorCancelFocus, executorInvalidateDispatchedFocus, executorCancelQueued, executorForget,
     executorRetainApplications, executorFinishSynchronously,
     executorHasPendingGeometry, executorHasPendingFocus, executorIsPending,
     executorHasDeferredParks,
     executorFocusKey, executorFocusPid, executorRaiseWindowsThenFocus, executorRequestFocus,
-    executorFocusedKeyForPid, executorLiveFrameForWindow,
+    FocusedWindowState, FocusedWinNone, FocusedWinUnknown, FocusedWinKnown,
+    executorFocusedWindowStateForPid, executorFocusedKeyForPid, executorLiveFrameForWindow,
     executorSubmittedCount, executorAppliedCount
 }
 use macos.window_discovery.{
@@ -262,6 +265,7 @@ data Manager {
         focusOriginKey: Cell (Option Int64),
         externalFocusAllowedDuringLayout: Cell Bool,
         focusJustDelivered: Cell Bool,
+        pendingAppActivationPid: Cell (Option Int),
         observers: Cell (List (Int, ForeignPtr)),
         onStatusChanged: Cell (Option (() -> Void)),
         onStaleTCC: Cell (Option (() -> Void)),
@@ -356,13 +360,13 @@ def managerMakeGoal(m: Manager, key: Int64, pid: Int, target: Rect, resizable: B
     WindowGoal { key: key, pid: pid, target: target, resizable: resizable, parking: isPark }
 }
 
-def managerCurrentFrontmostState(m: Manager, includePending: Bool, cache: Bool): (Option Int, Option Int64) =
+def managerCurrentFrontmostFull(m: Manager, includePending: Bool, cache: Bool): (Option Int, Option Int64, Bool) =
     if (includePending) {
         match executorFocusKey(m.executor) {
-            Some(k) -> (executorFocusPid(m.executor), Some(k)),
-            None -> managerCurrentFrontmostState(m, false, cache),
+            Some(k) -> (executorFocusPid(m.executor), Some(k), false),
+            None -> managerCurrentFrontmostFull(m, false, cache),
         }
-    } else if (!managerCanDiscover()) (None, None)
+    } else if (!managerCanDiscover()) (None, None, false)
     else {
         let pidOpt = match frontmostPid() {
             Some(p) -> Some(p),
@@ -376,22 +380,32 @@ def managerCurrentFrontmostState(m: Manager, includePending: Bool, cache: Bool):
         };
         match pidOpt {
             Some(pid) if (pid != m.ownPid) -> {
-                let kOpt = executorFocusedKeyForPid(m.executor, pid);
+                let st = executorFocusedWindowStateForPid(m.executor, pid);
+                let (kOpt, isUnknown) = match st {
+                    FocusedWinKnown(k) -> (Some(k), false),
+                    FocusedWinUnknown -> (None, true),
+                    FocusedWinNone -> (None, false),
+                };
                 if (cache) {
                     match kOpt { Some(k) -> cellSet(m.confirmedFocusKey, Some(k)), None -> () }
                 } else ();
-                (Some(pid), kOpt)
+                (Some(pid), kOpt, isUnknown)
             },
-            _ -> (None, None),
+            _ -> (None, None, false),
         }
     }
 
+def managerCurrentFrontmostState(m: Manager, includePending: Bool, cache: Bool): (Option Int, Option Int64) = {
+    let (pOpt, kOpt, _) = managerCurrentFrontmostFull(m, includePending, cache);
+    (pOpt, kOpt)
+}
+
 def managerCurrentFrontmostKey(m: Manager, includePending: Bool, cache: Bool): Option Int64 = {
-    let (_, kOpt) = managerCurrentFrontmostState(m, includePending, cache);
+    let (_, kOpt, _) = managerCurrentFrontmostFull(m, includePending, cache);
     kOpt
 }
 
-def managerApplyOutput(m: Manager, out: ManagerActionOutput): Void = {
+def managerApplyOutputWithPassiveFocus(m: Manager, out: ManagerActionOutput, passiveFocusKey: Option Int64): Void = {
     cellSet(m.paused, out.paused);
     cellSet(m.isVirtualMode, out.isVirtualMode);
     cellSet(m.currentLayoutName, out.layoutName);
@@ -461,34 +475,52 @@ def managerApplyOutput(m: Manager, out: ManagerActionOutput): Void = {
                         cellSet(focusPidCell, Some(pid));
                         let fk = k;
                         let fp = pid;
+                        let isPassive = optEqBy(passiveFocusKey, Some(fk), eqI64);
                         cellSet(focusActCell, Some(() -> {
                             if (!cellGet(m.paused) && managerCanDiscover()) {
                                 match mapI64Get(cellGet(m.pidByKey), fk) {
                                     Some(_) -> {
-                                        // During a two-phase workspace switch, raise non-occluded non-focused
-                                        // incoming windows BEFORE requesting focus on `fk`, so the incoming
-                                        // workspace covers the outgoing one without racing `fk`'s Z-order.
-                                        let raiseTargetsRev: Cell (List (Int, Int64)) = cellNew(Nil);
-                                        if (executorHasDeferredParks(m.executor)) {
-                                            let ca = cellNew(cellGet(m.activeWindowKeys));
-                                            while (match cellGet(ca) { Nil -> false, _ -> true }) {
-                                                match cellGet(ca) {
-                                                    Cons(ak, ra) -> {
-                                                        if (ak != fk && managerCoreShouldRaiseDuringSwitch(m.core, ak, fk)) {
-                                                            match mapI64Get(cellGet(m.pidByKey), ak) {
-                                                                Some(apid) -> cellSet(raiseTargetsRev, Cons((apid, ak), cellGet(raiseTargetsRev))),
-                                                                None -> (),
-                                                            }
-                                                        } else ();
-                                                        cellSet(ca, ra)
-                                                    },
-                                                    Nil -> (),
+                                        // If this EffFocus only re-asserted an already-focused window during
+                                        // a same-workspace geometry pass, check live focus before raising so
+                                        // a brand-new window (e.g. Mini Zen) that became focused mid-write
+                                        // is never buried back behind the previous main window.
+                                        let yieldFocus = if (isPassive) {
+                                            let (livePidOpt, liveKeyOpt, liveUnknown) = managerCurrentFrontmostFull(m, false, false);
+                                            let shouldYield = managerCoreShouldYieldPassiveFocus(true, liveUnknown, liveKeyOpt, fk);
+                                            if (shouldYield) {
+                                                match livePidOpt {
+                                                    Some(lp) if (lp > 0 && lp != m.ownPid) -> managerScheduleRefresh(m, Some(lp)),
+                                                    _ -> (),
                                                 }
-                                            }
-                                        } else ();
-                                        let _ = managerCoreBeginFocusDelivery(m.core, nowSec(), Some(fk));
-                                        executorRaiseWindowsThenFocus(m.executor, listRev(cellGet(raiseTargetsRev)), fp, fk, legacyFocus);
-                                        cellSet(m.focusJustDelivered, true)
+                                            } else ();
+                                            shouldYield
+                                        } else false;
+                                        if (!yieldFocus) {
+                                            // During a two-phase workspace switch, raise non-occluded non-focused
+                                            // incoming windows BEFORE requesting focus on `fk`, so the incoming
+                                            // workspace covers the outgoing one without racing `fk`'s Z-order.
+                                            let raiseTargetsRev: Cell (List (Int, Int64)) = cellNew(Nil);
+                                            if (executorHasDeferredParks(m.executor)) {
+                                                let ca = cellNew(cellGet(m.activeWindowKeys));
+                                                while (match cellGet(ca) { Nil -> false, _ -> true }) {
+                                                    match cellGet(ca) {
+                                                        Cons(ak, ra) -> {
+                                                            if (ak != fk && managerCoreShouldRaiseDuringSwitch(m.core, ak, fk)) {
+                                                                match mapI64Get(cellGet(m.pidByKey), ak) {
+                                                                    Some(apid) -> cellSet(raiseTargetsRev, Cons((apid, ak), cellGet(raiseTargetsRev))),
+                                                                    None -> (),
+                                                                }
+                                                            } else ();
+                                                            cellSet(ca, ra)
+                                                        },
+                                                        Nil -> (),
+                                                    }
+                                                }
+                                            } else ();
+                                            let _ = managerCoreBeginFocusDelivery(m.core, nowSec(), Some(fk));
+                                            executorRaiseWindowsThenFocus(m.executor, listRev(cellGet(raiseTargetsRev)), fp, fk, legacyFocus);
+                                            cellSet(m.focusJustDelivered, true)
+                                        } else ()
                                     },
                                     None -> (),
                                 }
@@ -571,8 +603,12 @@ def managerApplyOutput(m: Manager, out: ManagerActionOutput): Void = {
     executorSubmit(m.executor, goals, cellGet(focusKeyCell), cellGet(focusPidCell), focusAct)
 }
 
+def managerApplyOutput(m: Manager, out: ManagerActionOutput): Void =
+    managerApplyOutputWithPassiveFocus(m, out, None)
+
 def managerCancelPendingFocus(m: Manager): Void = {
     executorCancelFocus(m.executor);
+    executorInvalidateDispatchedFocus(m.executor);
     cellSet(m.externalFocusAllowedDuringLayout, true);
     let _ = managerCoreCancelFocusDelivery(m.core);
     ()
@@ -801,6 +837,8 @@ def managerHandleDiscoveryBatch(m: Manager, msg: DiscoveryBatchMsg): Void = {
             managerRefresh(m, msg.requestedForce, msg.scope)
         } else {
             let res = msg.result;
+            let prevCandKeys = listMap(cellGet(m.candidatesByKey), (p: (Int64, CandidateWindow)) -> { let (k, _) = p; k });
+            let prevActiveWs = cellGet(m.activeWorkspace);
             // Filter retained candidates: live && (busy || out-of-scope)
             cellSet(m.candidatesByKey, listFilter(cellGet(m.candidatesByKey), (p: (Int64, CandidateWindow)) -> {
                 let (_, cand) = p;
@@ -857,7 +895,7 @@ def managerHandleDiscoveryBatch(m: Manager, msg: DiscoveryBatchMsg): Void = {
                 match cellGet(m.onStaleTCC) { Some(cb) -> cb(), None -> () }
             } else ();
 
-            let (frontPidOpt, frontmost) = managerCurrentFrontmostState(m, false, !executorHasPendingFocus(m.executor));
+            let (frontPidOpt, frontmost, frontIsUnknown) = managerCurrentFrontmostFull(m, false, !executorHasPendingFocus(m.executor));
             let candidates = listMap(cellGet(m.candidatesByKey), (p: (Int64, CandidateWindow)) -> { let (_, c) = p; c });
             let traceEv = match getEnv("TALUS_TRACE_EVENTS") { Some(v) -> v == "1", None -> false };
             let out = managerCoreRefreshWithFrontmostPid(
@@ -865,7 +903,31 @@ def managerHandleDiscoveryBatch(m: Manager, msg: DiscoveryBatchMsg): Void = {
                 res.busyPids, res.visibleWindowIds, res.existingWindowIds,
                 res.deadHandles, res.eligibleVisibleWindowExists, frontmost, frontPidOpt, traceEv
             );
-            managerApplyOutput(m, out);
+            let passiveFocusKey = if (out.activeWorkspace == prevActiveWs) frontmost else None;
+            managerApplyOutputWithPassiveFocus(m, out, passiveFocusKey);
+
+            // Finish a deferred NSWorkspace activation (where AXFocusedWindow was initially None)
+            // only if discovery confirmed NO brand-new window was created for that PID.
+            match cellGet(m.pendingAppActivationPid) {
+                Some(apid) -> {
+                    let covered = match msg.scope {
+                        None -> true,
+                        Some(sc) -> listContainsBy(sc, apid, eqInt),
+                    };
+                    if (covered) {
+                        cellSet(m.pendingAppActivationPid, None);
+                        let hasNewForApid = listAny(res.windows, (w: macos.executor.DiscoveredAppWindow) ->
+                            w.pid == apid && !listContainsBy(prevCandKeys, w.key, eqI64)
+                        );
+                        if (!hasNewForApid && optEqBy(frontPidOpt, Some(apid), eqInt) && !frontIsUnknown) {
+                            let actOut = managerCoreHandleAppActivated(m.core, apid, nowSec(), axIsProcessTrusted(), isSessionScreenLocked(), frontmost, Nil);
+                            managerApplyOutput(m, actOut)
+                        } else ()
+                    } else ()
+                },
+                None -> (),
+            };
+
             match cellGet(m.onStatusChanged) { Some(cb) -> cb(), None -> () };
 
             if (cellGet(m.pendingDiscovery)) {
@@ -877,7 +939,7 @@ def managerHandleDiscoveryBatch(m: Manager, msg: DiscoveryBatchMsg): Void = {
 }
 
 def managerHandleAxFocus(m: Manager, eventPidOpt: Option Int): Void = {
-    let actual = managerCurrentFrontmostKey(m, false, false);
+    let (_, actual, isUnknown) = managerCurrentFrontmostFull(m, false, false);
     let actualPid = match actual { Some(k) -> mapI64Get(cellGet(m.pidByKey), k), None -> eventPidOpt };
     if (!managerDeferFocusEvent(m, actual, actualPid)) {
         cellSet(m.confirmedFocusKey, actual);
@@ -904,6 +966,13 @@ def managerHandleAxFocus(m: Manager, eventPidOpt: Option Int): Void = {
         if (out.statusChanged) {
             match cellGet(m.onStatusChanged) { Some(cb) -> cb(), None -> () }
         } else ()
+    } else if (isUnknown) {
+        // Even while a geometry/focus batch is in flight, queue discovery for an unindexed focused window
+        // so it is picked up immediately once the in-flight batch settles.
+        match eventPidOpt {
+            Some(pid) if (pid > 0 && pid != m.ownPid) -> managerScheduleRefresh(m, Some(pid)),
+            _ -> (),
+        }
     } else ()
 }
 
@@ -920,22 +989,55 @@ def managerHandleAppActivated(m: Manager, appPtr: Ptr): Void = {
         if (frontPid == pid) {
             let bundleId = fromNSStringPtr(msgSend0Opt(appPtr, objcSel("bundleIdentifier")));
             let isIgnored = strLen(bundleId) > 0 && listContainsBy(cellGet(m.ignoredApps), bundleId, eqStr);
-            let appFocused = if (managerCanDiscover()) executorFocusedKeyForPid(m.executor, pid) else None;
+            let focusedState = if (managerCanDiscover()) executorFocusedWindowStateForPid(m.executor, pid) else FocusedWinNone;
+            let (appFocused, isKnown, isUnknown) = match focusedState {
+                FocusedWinKnown(k) -> (Some(k), true, false),
+                FocusedWinUnknown -> (None, false, true),
+                FocusedWinNone -> (None, false, false),
+            };
+            let appHasVisible = listAny(cellGet(m.activeWindowKeys), (k) ->
+                optEqBy(mapI64Get(cellGet(m.pidByKey), k), Some(pid), eqInt)
+            );
             if (!managerDeferFocusEvent(m, appFocused, Some(pid))) {
                 cellSet(m.confirmedFocusKey, appFocused);
-                match appFocused {
-                    None if (!isIgnored) -> managerScheduleRefresh(m, Some(pid)),
-                    _ -> (),
-                };
-                let liveFrames = match appFocused {
-                    Some(fk) if (!listContainsBy(cellGet(m.activeWindowKeys), fk, eqI64)) -> managerCollectLiveFrames(m, false),
-                    _ -> Nil,
-                };
-                let out = managerCoreHandleAppActivated(m.core, pid, nowSec(), axIsProcessTrusted(), isSessionScreenLocked(), appFocused, liveFrames);
-                managerApplyOutput(m, out);
-                if (out.statusChanged) {
-                    match cellGet(m.onStatusChanged) { Some(cb) -> cb(), None -> () }
-                } else ()
+                let plan = managerCorePlanAppActivation(isKnown, isUnknown, appHasVisible);
+                match plan {
+                    AppActWaitForDiscovery -> {
+                        // App explicitly reports an unindexed focused window (e.g. brand-new Mini Zen
+                        // or unmanaged dialog). Do NOT raise the app's old main window over it;
+                        // schedule scoped discovery first.
+                        cellSet(m.pendingAppActivationPid, None);
+                        if (!isIgnored) managerScheduleRefresh(m, Some(pid)) else ()
+                    },
+                    AppActWaitThenSwitch -> {
+                        if (!isIgnored) {
+                            // Hidden app reported no focused window yet: discover first so a brand-new
+                            // window beats the old main window; fall back to old window only if none arrived.
+                            cellSet(m.pendingAppActivationPid, Some(pid));
+                            managerScheduleRefresh(m, Some(pid))
+                        } else {
+                            cellSet(m.pendingAppActivationPid, None)
+                        }
+                    },
+                    AppActSwitchNow -> {
+                        cellSet(m.pendingAppActivationPid, None);
+                        match appFocused {
+                            None if (!isIgnored) -> managerScheduleRefresh(m, Some(pid)),
+                            _ -> (),
+                        };
+                        let liveFrames = match appFocused {
+                            Some(fk) if (!listContainsBy(cellGet(m.activeWindowKeys), fk, eqI64)) -> managerCollectLiveFrames(m, false),
+                            _ -> Nil,
+                        };
+                        let out = managerCoreHandleAppActivated(m.core, pid, nowSec(), axIsProcessTrusted(), isSessionScreenLocked(), appFocused, liveFrames);
+                        managerApplyOutput(m, out);
+                        if (out.statusChanged) {
+                            match cellGet(m.onStatusChanged) { Some(cb) -> cb(), None -> () }
+                        } else ()
+                    },
+                }
+            } else if (isUnknown && !isIgnored) {
+                managerScheduleRefresh(m, Some(pid))
             } else ()
         } else ()
     }
@@ -1155,6 +1257,7 @@ def managerNew(cfg: Configuration): Manager = {
         focusOriginKey: cellNew(None),
         externalFocusAllowedDuringLayout: cellNew(false),
         focusJustDelivered: cellNew(false),
+        pendingAppActivationPid: cellNew(None),
         observers: cellNew(Nil),
         onStatusChanged: cellNew(None),
         onStaleTCC: cellNew(None),
