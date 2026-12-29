@@ -30,7 +30,10 @@ use macos.ffi.{
     cfAdopt, cfAdoptOpt, cfRetain, cfEqual, cfValueAsString, cfValueAsBool,
     axCreateApplication, dispatchMainQueue, readPtrAt, objcClassOpt
 }
-use macos.ax_io.{axValue, axCopyString, axCopyBool, axGetFrame, axSetFrameRaw, rawSetPosition, withoutAXAnimationsForApp}
+use macos.ax_io.{
+    axValue, axCopyAttrRawId, axIsAttrSettableId, axGetWindowId,
+    axCopyString, axCopyBool, axGetFrame, axSetFrameRaw, rawSetPosition, withoutAXAnimationsForApp
+}
 use macos.window_focus.{requestWindowFocus, raiseWindowOnly, reassertWindowFocus, activateRunningAppPid}
 use objc.{
     objcSel, objcAllocateClass, objcAddMethod, objcRegisterClass,
@@ -472,16 +475,7 @@ def discoverAppInActor(
 
     if (doEnumerate) {
         let sWindows = nsString("AXWindows");
-        let enumRes: (Int, Option ForeignPtr) = withForeignPtr(st.axApp, (ap) ->
-            withId(sWindows, (wp) ->
-                withAlloca(8, (outBuf) -> {
-                    scopedPtrWriteI64Le(outBuf, intToI64(0), intToI64(0));
-                    let err = c_AXUIElementCopyAttributeValue(ap, wp, outBuf);
-                    (err, cfAdoptOpt(readPtrAt(outBuf, 0)))
-                })
-            )
-        );
-        let (err, arrOpt) = enumRes;
+        let (err, arrOpt) = axCopyAttrRawId(st.axApp, sWindows);
         let hasVis = listLen(appVisible) > 0;
         if (err == kAXErrorAPIDisabled() && hasVis) cellSet(isStale, true) else ();
         if (err != kAXErrorSuccess() && err != kAXErrorAPIDisabled() && hasVis) cellSet(isBusy, true) else ();
@@ -513,16 +507,7 @@ def discoverAppInActor(
                         match cellGet(curEl) {
                             Cons(el, restEl) -> {
                                 let _ = withForeignPtr(el, (ep) -> c_AXUIElementSetMessagingTimeout(ep, floatToF32(0.1)));
-                                let roleRes: (Int, Option ForeignPtr) = withForeignPtr(el, (ep) ->
-                                    withId(sRole, (rp) ->
-                                        withAlloca(8, (outBuf) -> {
-                                            scopedPtrWriteI64Le(outBuf, intToI64(0), intToI64(0));
-                                            let rErr = c_AXUIElementCopyAttributeValue(ep, rp, outBuf);
-                                            (rErr, cfAdoptOpt(readPtrAt(outBuf, 0)))
-                                        })
-                                    )
-                                );
-                                let (roleErr, roleValOpt) = roleRes;
+                                let (roleErr, roleValOpt) = axCopyAttrRawId(el, sRole);
                                 if (roleErr == kAXErrorCannotComplete()) {
                                     cellSet(isBusy, true)
                                 } else {
@@ -538,14 +523,7 @@ def discoverAppInActor(
                                         _ -> false,
                                     };
                                     if (roleOk && !minimized) {
-                                        let widOpt: Option Int = withForeignPtr(el, (ep) ->
-                                            withAlloca(4, (widBuf) -> {
-                                                scopedPtrWriteI32Le(widBuf, 0, 0);
-                                                let wErr = c_AXUIElementGetWindow(ep, widBuf);
-                                                let wv = scopedPtrReadI32Le(widBuf, 0);
-                                                if (wErr == kAXErrorSuccess() && wv != 0) Some(wv) else None
-                                            })
-                                        );
+                                        let widOpt = axGetWindowId(el);
                                         match axGetFrame(el) {
                                             None -> cellSet(isBusy, true),
                                             Some(rect) -> {
@@ -560,25 +538,9 @@ def discoverAppInActor(
                                                         _ -> false,
                                                     };
                                                     if (subroleOk && !isModal) {
-                                                        let canMove = withForeignPtr(el, (ep) ->
-                                                            withId(sPos, (pp) ->
-                                                                withAlloca(4, (bBuf) -> {
-                                                                    scopedPtrWriteI32Le(bBuf, 0, 0);
-                                                                    let mErr = c_AXUIElementIsAttributeSettable(ep, pp, bBuf);
-                                                                    mErr == kAXErrorSuccess() && scopedPtrByteAt(bBuf, 0) != 0
-                                                                })
-                                                            )
-                                                        );
+                                                        let canMove = axIsAttrSettableId(el, sPos);
                                                         if (canMove) {
-                                                            let resizable = withForeignPtr(el, (ep) ->
-                                                                withId(sSize, (sp) ->
-                                                                    withAlloca(4, (bBuf) -> {
-                                                                        scopedPtrWriteI32Le(bBuf, 0, 0);
-                                                                        let sErr = c_AXUIElementIsAttributeSettable(ep, sp, bBuf);
-                                                                        sErr == kAXErrorSuccess() && scopedPtrByteAt(bBuf, 0) != 0
-                                                                    })
-                                                                )
-                                                            );
+                                                            let resizable = axIsAttrSettableId(el, sSize);
                                                             let title = match axCopyString(el, "AXTitle") {
                                                                 Some(t) -> t,
                                                                 None -> "",
@@ -624,16 +586,7 @@ def discoverAppInActor(
                     if (listContainsBy(seen, k, eqI64)) {
                         cellSet(keptRev, Cons((k, fp), cellGet(keptRev)))
                     } else {
-                        let rErr = withForeignPtr(fp, (ep) ->
-                            withId(sRole, (rp) ->
-                                withAlloca(8, (outBuf) -> {
-                                    scopedPtrWriteI64Le(outBuf, intToI64(0), intToI64(0));
-                                    let e = c_AXUIElementCopyAttributeValue(ep, rp, outBuf);
-                                    let _ = cfAdoptOpt(readPtrAt(outBuf, 0));
-                                    e
-                                })
-                            )
-                        );
+                        let (rErr, _) = axCopyAttrRawId(fp, sRole);
                         if (rErr == kAXErrorInvalidUIElement()) {
                             cellSet(deadRev, Cons(k, cellGet(deadRev)))
                         } else {

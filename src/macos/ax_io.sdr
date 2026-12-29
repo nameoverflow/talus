@@ -7,11 +7,12 @@
 use std.option.{Option, Some, None}
 use std.math.abs
 use sys.time.sleepMs
-use objc.{objcClass, objcSel, idAdopt, withId, nsString, msgSend0}
+use objc.{Id, NSString, objcClass, objcSel, idAdopt, withId, nsString, msgSend0}
 use layout.{Rect, rectNew}
 use macos.ffi.{
     c_AXUIElementCopyAttributeValue, c_AXUIElementCopyMultipleAttributeValues,
     c_AXUIElementSetAttributeValue, c_AXUIElementSetAttributeValueScoped,
+    c_AXUIElementIsAttributeSettable, c_AXUIElementGetWindow,
     c_AXUIElementGetPid, c_AXUIElementCreateApplication, c_AXUIElementSetMessagingTimeout,
     c_AXValueGetTypeID, c_AXValueCreate, c_AXValueGetValue, c_AXValueGetValueRaw,
     c_CFGetTypeID, c_CFArrayGetCount, c_CFArrayGetValueAtIndex,
@@ -23,18 +24,44 @@ use macos.ffi.{
 
 extern "objc_msgSend" def c_arrAddScoped(arr: ScopedPtr, sel: Ptr, item: ScopedPtr): Void
 
-pub def axValue(el: ForeignPtr, attrName: String): Option ForeignPtr = {
-    let attr = nsString(attrName);
+/// Flat top-level AX helpers (avoid nesting `withForeignPtr` -> `withId` -> `withAlloca`
+/// closures inside larger `withAutoreleasePool` blocks, which triggers a Sidra 0.9.0 `-O2`
+/// double-`$icls$` dropped-store miscompilation).
+pub def axCopyAttrRawId(el: ForeignPtr, attr: Id NSString): (Int, Option ForeignPtr) =
     withForeignPtr(el, (ep) ->
         withId(attr, (ap) ->
             withAlloca(8, (outBuf) -> {
                 scopedPtrWriteI64Le(outBuf, intToI64(0), intToI64(0));
                 let err = c_AXUIElementCopyAttributeValue(ep, ap, outBuf);
-                if (err == kAXErrorSuccess()) cfAdoptOpt(readPtrAt(outBuf, 0))
-                else None
+                (err, cfAdoptOpt(readPtrAt(outBuf, 0)))
             })
         )
     )
+
+pub def axIsAttrSettableId(el: ForeignPtr, attr: Id NSString): Bool =
+    withForeignPtr(el, (ep) ->
+        withId(attr, (ap) ->
+            withAlloca(4, (bBuf) -> {
+                scopedPtrWriteI32Le(bBuf, 0, 0);
+                let err = c_AXUIElementIsAttributeSettable(ep, ap, bBuf);
+                err == kAXErrorSuccess() && scopedPtrByteAt(bBuf, 0) != 0
+            })
+        )
+    )
+
+pub def axGetWindowId(el: ForeignPtr): Option Int =
+    withForeignPtr(el, (ep) ->
+        withAlloca(4, (widBuf) -> {
+            scopedPtrWriteI32Le(widBuf, 0, 0);
+            let wErr = c_AXUIElementGetWindow(ep, widBuf);
+            let wv = scopedPtrReadI32Le(widBuf, 0);
+            if (wErr == kAXErrorSuccess() && wv != 0) Some(wv) else None
+        })
+    )
+
+pub def axValue(el: ForeignPtr, attrName: String): Option ForeignPtr = {
+    let (err, valOpt) = axCopyAttrRawId(el, nsString(attrName));
+    if (err == kAXErrorSuccess()) valOpt else None
 }
 
 pub def axCopyString(el: ForeignPtr, attrName: String): Option String =
